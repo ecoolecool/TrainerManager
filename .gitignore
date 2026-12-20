@@ -1,0 +1,23 @@
+# 编译产物与运行时数据不入库
+bin/
+*.exe
+*.ini
+*.zip
+*.log
+
+# 程序运行时数据（发布包/本机缓存）
+GameNames.txt
+GamePaths.txt
+_download_log.txt
+_fling_updates.txt
+_move_log.csv
+_recent_marks.txt
+_steam_apps.txt
+_目录.html
+_covers/
+_其他文件/
+
+# 系统/编辑器杂项
+Thumbs.db
+desktop.ini
+.vs/
