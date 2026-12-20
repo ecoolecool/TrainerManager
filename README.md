@@ -45,6 +45,9 @@ csc /nologo /target:winexe /win32manifest:app.manifest ^
 | `app.manifest` | 应用程序清单（DPI、执行级别等） |
 | `build.ps1` | 一键编译脚本 |
 | `docs\使用说明.txt` | 用户帮助文件，随发布包一起分发 |
+| `CHANGELOG.md` | 各版本更新日志（倒序） |
+
+版本更新内容见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 使用说明
 
