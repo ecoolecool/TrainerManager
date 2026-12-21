@@ -15,6 +15,7 @@ mod updates;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::Local;
@@ -37,14 +38,15 @@ use tm_platform::theme::Palette;
 use tm_platform::win::detect::{epic_installed_names, steam_installed_appids, system_dark_mode};
 use tm_platform::win::layout::{
     clamp_scroll, file_index_at, fling_layout, fling_row_at, game_index_at, game_list_top,
-    input_layout, menu_layout, modal_layout, progress_layout, sb_drag, sb_geom, sb_jump,
-    tile_index_at, tiles_geom, RightBarLayout, RightTarget, FILE_HEADER_H, FILE_ROW_H,
-    FLING_ROW_H, GAME_ITEM_H, GAP, LEFT_W, MARGIN, RIGHTBAR_H, RIGHT_X, SB_W, STATUS_H,
+    input_layout, menu_layout, modal_layout, paths_layout, progress_layout, sb_drag, sb_geom,
+    sb_jump, tile_index_at, tiles_geom, RightBarLayout, RightTarget, FILE_HEADER_H, FILE_ROW_H,
+    FLING_ROW_H, GAME_ITEM_H, GAP, LEFT_W, MARGIN, PATHS_LINE_H, RIGHTBAR_H, RIGHT_X, SB_W,
+    STATUS_H,
 };
 use tm_platform::win::render::{
     CtxMenuFrame, FileRow, FlingFileRow, FlingFrame, FrameSnapshot, GameItem, InputFrame,
-    LeftFrame, ListFrame, ModalFrame, ProgressFrame, RightBarFrame, ScrollFrame, TileItem,
-    ToolbarFrame, ViewMode,
+    LeftFrame, ListFrame, ModalFrame, PathsFrame, ProgressFrame, RightBarFrame, ScrollFrame,
+    TileItem, ToolbarFrame, ViewMode,
 };
 use tm_platform::win::toolbar::{date_idx, ToolbarAction, ToolbarLayout, ToolbarState, TOOLBAR_H};
 use tm_platform::win::window::{run_live, InputEvent};
@@ -203,6 +205,11 @@ struct UiState {
     fling_dlg: Option<FlingData>,
     /// FLiNG 加载世代号（每次发起加载递增，过期结果丢弃）。
     fling_gen: u64,
+    /// 工具栏按钮弹出菜单（C# ShowDirOptionsMenu 1825 / ShowUpdateOptionsMenu 1841 /
+    /// ShowCoverOptionsMenu 1809；overlay 实现）。(种类, 按钮左缘 x)——弹出点 y 恒为 TOOLBAR_H。
+    tb_menu: Option<(TbMenuKind, f32)>,
+    /// 安装路径设置对话框（C# ConfigureGamePaths 2941；窗口内 overlay，多行编辑态）。
+    paths_dlg: Option<PathsData>,
 }
 
 /// DarkMsg 模态框数据（C# DarkMsgForm 4460；窗口内 overlay 实现）。
@@ -227,6 +234,9 @@ enum ModalTag {
     DlDone { gname: String, need_cover: bool },
     /// 检索封面确认（C# 3663 YesNo）：点"是"→ 进度框 + 后台检索封面。
     CoverConfirm(String),
+    /// 补缺失封面确认（C# FetchMissingCovers 1947 YesNo）：点"是"→ 进度框 + 批量抓取。
+    /// 文案已在触发时拼好；此处只携带抓取清单（游戏名, 中文名）。
+    MissingCoverConfirm(Vec<(String, Option<String>)>),
 }
 
 /// 待执行的 FLiNG 信息对话框下载（C# download 3554-3680 解析出的全部参数）。
@@ -298,6 +308,50 @@ struct ProgressData {
     text: String,
     done: usize,
     total: usize,
+    /// 取消信号（C# ProgressForm.Canceled）：关框/取消按钮置位，批量工作线程
+    /// 每步检查后自行收尾（None = 该进度框不可取消，如单游戏手动封面）。
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+/// 工具栏按钮弹出菜单种类（C# v5.32/5.33 三处）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TbMenuKind {
+    /// "目录选择"（C# ShowDirOptionsMenu 1825）。
+    Dir,
+    /// "游戏修改器更新"（C# ShowUpdateOptionsMenu 1841）。
+    Update,
+    /// "获取游戏封面"（C# ShowCoverOptionsMenu 1809）。
+    Cover,
+}
+
+/// 工具栏弹出菜单项（三处均 2 项、无分隔条；文字与 C# 逐字一致）。
+fn tb_menu_items(kind: TbMenuKind) -> Vec<(String, bool)> {
+    match kind {
+        TbMenuKind::Dir => vec![
+            ("游戏安装目录".to_string(), false),
+            ("修改器存放目录".to_string(), false),
+        ],
+        TbMenuKind::Update => vec![
+            ("已安装游戏修改器".to_string(), false),
+            ("全部游戏修改器".to_string(), false),
+        ],
+        TbMenuKind::Cover => vec![
+            ("获取已有游戏封面".to_string(), false),
+            ("获取所有游戏封面".to_string(), false),
+        ],
+    }
+}
+
+/// 安装路径设置对话框状态（C# ConfigureGamePaths 多行 TextBox 编辑态）。
+struct PathsData {
+    /// 每行一个游戏安装根目录（BOM 已剥）。
+    lines: Vec<String>,
+    /// 插入符所在行。
+    caret_line: usize,
+    /// 插入符所在列（字符下标）。
+    caret_col: usize,
+    /// 文本区滚动量（逻辑像素）。
+    scroll: f32,
 }
 
 /// 右键菜单项（C# AttachGameMenu 1183-1272 完整顺序：9 项 + 1 分隔条）。
@@ -336,6 +390,12 @@ enum UiEvent {
     FlingDl(PendingDl, Result<updates::DownloadedFile, String>),
     /// FLiNG 信息对话框：下载成功后置的封面检索完成（游戏名 + 是否成功）。
     FlingCover(String, bool),
+    /// 批量任务进度一步（已完成数, 游戏名, 成功数, okLabel "新版本"/"成功"）。
+    /// C# ProgressForm.Report 4715 等价。
+    BatchStep(usize, String, usize, &'static str),
+    /// "游戏修改器更新"检查完成（Some = 未取消的结果表，并入缓存 + 完成弹窗；
+    /// None = 已取消，仅收尾）。
+    CheckDone(Option<BTreeMap<String, FlingInfo>>),
 }
 
 fn main() {
@@ -667,6 +727,8 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
         busy: false,
         fling_dlg: None,
         fling_gen: 0,
+        tb_menu: None,
+        paths_dlg: None,
     }));
     let initial = {
         let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1063,6 +1125,54 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                     }
                     changed = true;
                 }
+                UiEvent::BatchStep(done, game, ok, label) => {
+                    // C# ProgressForm.Report 4715："{done} / {total}（{okLabel} {ok}）  {游戏>24截断}..."
+                    if let Some(p) = st.progress.as_mut() {
+                        let chars: Vec<char> = game.chars().collect();
+                        let g: String = if chars.len() > 24 {
+                            format!("{}...", chars[..24].iter().collect::<String>())
+                        } else {
+                            game.clone()
+                        };
+                        p.done = done;
+                        p.text = format!("{done} / {}（{label} {ok}）  {g}", p.total);
+                    }
+                    changed = true;
+                }
+                UiEvent::CheckDone(map) => {
+                    // C# 3139-3154：未取消 → 并入 flingInfo（seen 以旧值为准）+
+                    // SaveFlingCache + "检查完成"信息框；取消 → 仅收尾。
+                    st.busy = false;
+                    st.progress = None;
+                    if let Some(map) = map {
+                        let n = map.len();
+                        let cnt = map.values().filter(|i| i.has_update).count();
+                        if n > 0 {
+                            for (g, mut info) in map {
+                                if let Some(old) = st.fling.get(&g) {
+                                    info.seen = info.seen || old.seen;
+                                }
+                                st.fling.insert(g, info);
+                            }
+                            if writable {
+                                if let Some(dir) = &poll_dir {
+                                    let _ = std::fs::write(
+                                        dir.join("_fling_updates.txt"),
+                                        updates::render_fling_cache(&st.fling),
+                                    );
+                                }
+                            }
+                        }
+                        st.modal = Some(ModalData {
+                            caption: "游戏修改器更新".to_string(),
+                            text: format!("检查完成：{n} 款游戏，其中 {cnt} 款在 FLiNG 上有更新的版本。"),
+                            yes_no: false,
+                            warn: false,
+                            tag: None,
+                        });
+                    }
+                    changed = true;
+                }
             }
         }
         if let Some(dir) = rescan_dir {
@@ -1108,6 +1218,12 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
         let mut do_fling_load: Option<(u64, String)> = None;
         let mut do_fling_dl_start: Option<PendingDl> = None;
         let mut do_fling_cover: Option<String> = None;
+        // v0.7.0 工具栏三菜单流程（解锁后执行；语义见对应 C# 函数）
+        let mut do_open_paths = false;
+        let mut do_check_updates: Option<bool> = None;
+        let mut do_fetch_missing: Option<bool> = None;
+        let mut do_missing_start: Option<Vec<(String, Option<String>)>> = None;
+        let mut do_paths_saved = false;
         {
             let mut st = f5_shared.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = st.modal.clone() {
@@ -1136,6 +1252,10 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                 }
                                 (Some(ModalTag::CoverConfirm(g)), Some(0)) => {
                                     do_fling_cover = Some(g.clone());
+                                }
+                                (Some(ModalTag::MissingCoverConfirm(pairs)), Some(0)) => {
+                                    // C# FetchMissingCovers 1956-1958：点"是" → FetchCovers(todo, false)
+                                    do_missing_start = Some(pairs.clone());
                                 }
                                 _ => {}
                             }
@@ -1183,6 +1303,7 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                                     text: String::new(),
                                                     done: 0,
                                                     total: 1,
+                                                    cancel: None,
                                                 });
                                                 do_manual_cover = Some((g, kw));
                                             }
@@ -1278,6 +1399,7 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                             text: String::new(),
                                             done: 0,
                                             total: 1,
+                                            cancel: None,
                                         });
                                         do_manual_cover = Some((g, kw));
                                     }
@@ -1285,6 +1407,165 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                             }
                         }
                         // 其他位置点击：吞掉（C# ShowDialog）
+                    }
+                    InputEvent::Move { x, y, .. } => {
+                        if st.mouse != Some((x, y)) {
+                            st.mouse = Some((x, y));
+                            st.dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if st.paths_dlg.is_some() {
+                // 安装路径设置（C# ConfigureGamePaths ShowDialog：吞掉其余全部输入）。
+                // 偏差（记入提交信息）：点文本区不移动插入符（C# TextBox 点击定位）；
+                // 多行 TextBox 中 Enter = 换行（WinForms AcceptButton 不触发）。
+                match ev {
+                    InputEvent::Key(vk) => {
+                        if vk == 0x1B {
+                            // Esc = CancelButton
+                            st.paths_dlg = None;
+                        } else if let Some(d) = st.paths_dlg.as_mut() {
+                            let len = |d: &PathsData| d.lines[d.caret_line].chars().count();
+                            match vk {
+                                0x0D => {
+                                    // Enter：在插入符处换行
+                                    let chars: Vec<char> = d.lines[d.caret_line].chars().collect();
+                                    let col = d.caret_col.min(chars.len());
+                                    let head: String = chars[..col].iter().collect();
+                                    let rest: String = chars[col..].iter().collect();
+                                    d.lines[d.caret_line] = head;
+                                    d.lines.insert(d.caret_line + 1, rest);
+                                    d.caret_line += 1;
+                                    d.caret_col = 0;
+                                }
+                                0x08 => {
+                                    // Backspace：删前一个字符；行首则并回上一行
+                                    if d.caret_col > 0 {
+                                        let mut chars: Vec<char> =
+                                            d.lines[d.caret_line].chars().collect();
+                                        chars.remove(d.caret_col - 1);
+                                        d.lines[d.caret_line] = chars.into_iter().collect();
+                                        d.caret_col -= 1;
+                                    } else if d.caret_line > 0 {
+                                        let prev_len = d.lines[d.caret_line - 1].chars().count();
+                                        let cur = std::mem::take(&mut d.lines[d.caret_line]);
+                                        d.lines[d.caret_line - 1].push_str(&cur);
+                                        d.lines.remove(d.caret_line);
+                                        d.caret_line -= 1;
+                                        d.caret_col = prev_len;
+                                    }
+                                }
+                                0x2E => {
+                                    // Delete：删插入符处字符；行尾则并下一行
+                                    let l = len(d);
+                                    if d.caret_col < l {
+                                        let mut chars: Vec<char> =
+                                            d.lines[d.caret_line].chars().collect();
+                                        chars.remove(d.caret_col);
+                                        d.lines[d.caret_line] = chars.into_iter().collect();
+                                    } else if d.caret_line + 1 < d.lines.len() {
+                                        let next = std::mem::take(&mut d.lines[d.caret_line + 1]);
+                                        d.lines[d.caret_line].push_str(&next);
+                                        d.lines.remove(d.caret_line + 1);
+                                    }
+                                }
+                                0x25 => {
+                                    // ←
+                                    d.caret_col = d.caret_col.saturating_sub(1);
+                                }
+                                0x27 => {
+                                    // →
+                                    let l = len(d);
+                                    d.caret_col = (d.caret_col + 1).min(l);
+                                }
+                                0x26 => {
+                                    // ↑
+                                    if d.caret_line > 0 {
+                                        d.caret_line -= 1;
+                                        let l = len(d);
+                                        d.caret_col = d.caret_col.min(l);
+                                    }
+                                }
+                                0x28 => {
+                                    // ↓
+                                    if d.caret_line + 1 < d.lines.len() {
+                                        d.caret_line += 1;
+                                        let l = len(d);
+                                        d.caret_col = d.caret_col.min(l);
+                                    }
+                                }
+                                0x24 => {
+                                    // Home
+                                    d.caret_col = 0;
+                                }
+                                0x23 => {
+                                    // End
+                                    let l = len(d);
+                                    d.caret_col = l;
+                                }
+                                _ => {}
+                            }
+                        }
+                        st.dirty = true;
+                    }
+                    InputEvent::Char(c) => {
+                        if let Some(d) = st.paths_dlg.as_mut() {
+                            let chars: Vec<char> = d.lines[d.caret_line].chars().collect();
+                            let col = d.caret_col.min(chars.len());
+                            let mut s: String = chars[..col].iter().collect();
+                            s.push(c);
+                            s.extend(chars[col..].iter());
+                            d.lines[d.caret_line] = s;
+                            d.caret_col = col + 1;
+                            st.dirty = true;
+                        }
+                    }
+                    InputEvent::Click { x, y, client_w, client_h } => {
+                        let lay = paths_layout(client_w, client_h);
+                        if lay.close.contains(x, y) || lay.btn_cancel.contains(x, y) {
+                            st.paths_dlg = None;
+                        } else if lay.btn_ok.contains(x, y) {
+                            if let Some(d) = st.paths_dlg.take() {
+                                // C# 3019：WriteAllText + UTF8Encoding(true)（带 BOM）
+                                let text = d.lines.join("\n");
+                                let ok = std::fs::write(
+                                    portable_in.root.join("GamePaths.txt"),
+                                    format!("\u{FEFF}{text}"),
+                                )
+                                .is_ok();
+                                if ok {
+                                    // 重新解析登记目录（与启动读取同路径），
+                                    // 保存成功后 StartPlatformScan 在锁外触发。
+                                    st.snap.custom_dirs = parse_game_paths(&text, |p| p.is_dir())
+                                        .into_iter()
+                                        .map(PathBuf::from)
+                                        .collect();
+                                    do_paths_saved = true;
+                                } else {
+                                    st.modal = Some(ModalData {
+                                        caption: "安装路径设置".to_string(),
+                                        text: "保存失败：无法写入 GamePaths.txt（目录只读或被占用）。"
+                                            .to_string(),
+                                        yes_no: false,
+                                        warn: true,
+                                        tag: None,
+                                    });
+                                }
+                            }
+                        }
+                        // 其他位置点击：吞掉（C# ShowDialog）
+                    }
+                    InputEvent::Scroll { x, y, dy, client_w, client_h } => {
+                        let lay = paths_layout(client_w, client_h);
+                        if lay.txt.contains(x, y) {
+                            if let Some(d) = st.paths_dlg.as_mut() {
+                                let content_h =
+                                    d.lines.len().saturating_sub(1) as f32 * PATHS_LINE_H;
+                                d.scroll = clamp_scroll(d.scroll + dy, content_h, lay.txt.h);
+                            }
+                            st.dirty = true;
+                        }
                     }
                     InputEvent::Move { x, y, .. } => {
                         if st.mouse != Some((x, y)) {
@@ -1302,12 +1583,21 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                     InputEvent::Click { x, y, client_w, client_h } => {
                         let lay = progress_layout(client_w, client_h);
                         if lay.close.contains(x, y) || lay.btn_cancel.contains(x, y) {
+                            // C# ProgressForm.Canceled：批量工作线程据此提前收尾
+                            if let Some(c) =
+                                st.progress.as_ref().and_then(|p| p.cancel.as_ref())
+                            {
+                                c.store(true, Ordering::SeqCst);
+                            }
                             st.progress = None;
                             st.busy = false;
                             st.dirty = true;
                         }
                     }
                     InputEvent::Key(vk) if vk == 0x1B => {
+                        if let Some(c) = st.progress.as_ref().and_then(|p| p.cancel.as_ref()) {
+                            c.store(true, Ordering::SeqCst);
+                        }
                         st.progress = None;
                         st.busy = false;
                         st.dirty = true;
@@ -1467,8 +1757,11 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                         // Enter = C# RunSelected
                         run_selected(&mut st);
                     } else if vk == 0x1B {
-                        // Esc：先收右键菜单，再收排序弹层
-                        if st.ctx_menu.take().is_some() || st.sort_open {
+                        // Esc：先收右键菜单/工具栏弹层，再收排序弹层
+                        if st.ctx_menu.take().is_some()
+                            || st.tb_menu.take().is_some()
+                            || st.sort_open
+                        {
                             st.sort_open = false;
                             st.dirty = true;
                         }
@@ -1479,6 +1772,7 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                     if st.sort_open {
                         st.sort_open = false;
                     }
+                    st.tb_menu = None;
                     st.ctx_menu = if x < LEFT_W && y >= game_list_top() && y < client_h - STATUS_H {
                         Some((x, y))
                     } else {
@@ -1520,6 +1814,7 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                                 text: String::new(),
                                                 done: 0,
                                                 total: 1,
+                                                cancel: None,
                                             });
                                             do_fetch_cover = Some((g, cn));
                                         }
@@ -1687,12 +1982,48 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                 _ => {}
                             }
                         }
+                    } else if let Some((kind, anchor_x)) = st.tb_menu {
+                        // 工具栏弹层已开：任意点击先收菜单（C# ContextMenuStrip），
+                        // 命中菜单项才执行对应动作。
+                        st.tb_menu = None;
+                        st.dirty = true;
+                        let lay = menu_layout(&tb_menu_items(kind), client_w, client_h, anchor_x, TOOLBAR_H);
+                        if let Some(i) = lay.hit(x, y) {
+                            match (kind, i) {
+                                (TbMenuKind::Dir, 0) => do_open_paths = true,
+                                (TbMenuKind::Dir, 1) => do_pick_dir = true,
+                                (TbMenuKind::Update, 0) => do_check_updates = Some(true),
+                                (TbMenuKind::Update, 1) => do_check_updates = Some(false),
+                                (TbMenuKind::Cover, 0) => do_fetch_missing = Some(true),
+                                (TbMenuKind::Cover, 1) => do_fetch_missing = Some(false),
+                                _ => {}
+                            }
+                        }
                     } else if y < TOOLBAR_H {
                         let lay = ToolbarLayout::compute(client_w);
                         match lay.hit(x, y, st.toolbar.date_open) {
                             Some(t) => match st.toolbar.click(t) {
                                 ToolbarAction::Refresh => do_refresh = true,
-                                ToolbarAction::PickDir => do_pick_dir = true,
+                                // 三处下拉菜单（C# ShowDirOptionsMenu 等）：记按钮左缘 x 作弹层锚点
+                                ToolbarAction::DirMenu => {
+                                    st.tb_menu =
+                                        Some((TbMenuKind::Dir, lay.dir_select.map(|r| r.x).unwrap_or(580.0)));
+                                    st.dirty = true;
+                                }
+                                ToolbarAction::UpdateMenu => {
+                                    st.tb_menu = Some((
+                                        TbMenuKind::Update,
+                                        lay.update.map(|r| r.x).unwrap_or(660.0),
+                                    ));
+                                    st.dirty = true;
+                                }
+                                ToolbarAction::CoverMenu => {
+                                    st.tb_menu = Some((
+                                        TbMenuKind::Cover,
+                                        lay.cover.map(|r| r.x).unwrap_or(776.0),
+                                    ));
+                                    st.dirty = true;
+                                }
                                 ToolbarAction::OpenFling => {
                                     let _ = tm_platform::win::shell::open_url("https://flingtrainer.com/");
                                 }
@@ -2006,6 +2337,7 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                         text: String::new(),
                         done: 0,
                         total: 1,
+                        cancel: None,
                     });
                     st.dirty = true;
                 }
@@ -2040,6 +2372,248 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                     Err(_) => false,
                 };
                 let _ = tx_fc.send(UiEvent::FlingCover(g, ok));
+            });
+        }
+        if do_open_paths {
+            // C# ConfigureGamePaths 2976-2980：读 GamePaths.txt（C# Encoding.UTF8 自动剥 BOM）。
+            let text = std::fs::read_to_string(portable_in.root.join("GamePaths.txt"))
+                .unwrap_or_default();
+            let text = tm_core::naming::strip_bom(&text);
+            let lines: Vec<String> = text
+                .split('\n')
+                .map(|l| l.trim_end_matches('\r').to_string())
+                .collect();
+            let mut st = f5_shared.lock().unwrap_or_else(|e| e.into_inner());
+            st.paths_dlg = Some(PathsData {
+                lines,
+                caret_line: 0,
+                caret_col: 0,
+                scroll: 0.0,
+            });
+            st.dirty = true;
+        }
+        if do_paths_saved {
+            // C# 3026：保存成功后 StartPlatformScan() ≙ 重扫 + 后台平台检测。
+            if let Some(dir) = f5_dir.clone() {
+                refresh_scan(&f5_shared, &dir, writable, &f5_tx);
+            }
+        }
+        if let Some(installed_only) = do_check_updates {
+            // C# CheckUpdates 3091-3098：跳过 "(未整理)"；installedOnly 跳过无平台标记游戏；按游戏名去重。
+            let items: Vec<updates::CheckItem> = {
+                let st = f5_shared.lock().unwrap_or_else(|e| e.into_inner());
+                let mut seen = std::collections::HashSet::new();
+                st.rows
+                    .iter()
+                    .filter(|r| {
+                        r.game != tm_core::model::UNSORTED
+                            && (!installed_only || r.platform.is_some())
+                            && seen.insert(r.game.clone())
+                    })
+                    .map(|r| updates::CheckItem {
+                        game: r.game.clone(),
+                        local_max: r.local_max,
+                    })
+                    .collect()
+            };
+            if items.is_empty() {
+                let mut st = f5_shared.lock().unwrap_or_else(|e| e.into_inner());
+                st.modal = Some(ModalData {
+                    caption: "游戏修改器更新".to_string(),
+                    text: "没有可检查的游戏。".to_string(),
+                    yes_no: false,
+                    warn: false,
+                    tag: None,
+                });
+                st.dirty = true;
+            } else {
+                // C# 3106-3109：ProgressForm("正在检查 FLiNG 更新...", "新版本")，可取消。
+                let cancel = Arc::new(AtomicBool::new(false));
+                {
+                    let mut st = f5_shared.lock().unwrap_or_else(|e| e.into_inner());
+                    st.busy = true;
+                    st.progress = Some(ProgressData {
+                        title: "正在检查 FLiNG 更新...".to_string(),
+                        text: String::new(),
+                        done: 0,
+                        total: items.len(),
+                        cancel: Some(Arc::clone(&cancel)),
+                    });
+                    st.dirty = true;
+                }
+                let tx_c = menu_tx.clone();
+                std::thread::spawn(move || {
+                    let fetcher = match http::HttpFetcher::new() {
+                        Ok(f) => f,
+                        Err(_) => {
+                            let _ = tx_c.send(UiEvent::CheckDone(None));
+                            return;
+                        }
+                    };
+                    let mut results: BTreeMap<String, FlingInfo> = BTreeMap::new();
+                    let (mut done, mut found) = (0usize, 0usize);
+                    for it in &items {
+                        if cancel.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        // C# 3120：逐个检查以便及时取消；has_update 已含 2 天阈值。
+                        if let Some(fi) =
+                            updates::check_updates(&fetcher, std::slice::from_ref(it))
+                                .into_values()
+                                .next()
+                        {
+                            if fi.has_update {
+                                found += 1;
+                            }
+                            results.insert(it.game.clone(), fi);
+                        }
+                        done += 1;
+                        let _ = tx_c.send(UiEvent::BatchStep(
+                            done,
+                            it.game.clone(),
+                            found,
+                            "新版本",
+                        ));
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                    }
+                    // C# 3139：取消 → 不合并、不弹完成框（进度框主线程已关）。
+                    let _ = tx_c.send(UiEvent::CheckDone(if cancel.load(Ordering::SeqCst) {
+                        None
+                    } else {
+                        Some(results)
+                    }));
+                });
+            }
+        }
+        if let Some(installed_only) = do_fetch_missing {
+            // C# FetchMissingCovers 1857-1959：过滤 → plan_missing（副作用：删重复封面）→ 提示/确认/直接抓。
+            let games: Vec<String> = {
+                let st = f5_shared.lock().unwrap_or_else(|e| e.into_inner());
+                let mut seen = std::collections::HashSet::new();
+                st.rows
+                    .iter()
+                    .filter(|r| {
+                        r.game != tm_core::model::UNSORTED
+                            && (!installed_only || r.platform.is_some())
+                            && seen.insert(r.game.clone())
+                    })
+                    .map(|r| r.game.clone())
+                    .collect()
+            };
+            let dir = f5_dir.clone().unwrap_or_default();
+            let plan = covers::plan_missing(&games, &covers::covers_dir(&dir));
+            let todo: Vec<(String, Option<String>)> = {
+                let st = f5_shared.lock().unwrap_or_else(|e| e.into_inner());
+                plan.todo
+                    .iter()
+                    .filter_map(|g| {
+                        st.rows
+                            .iter()
+                            .find(|r| r.game == *g)
+                            .map(|r| (r.game.clone(), r.cn.clone()))
+                    })
+                    .collect()
+            };
+            if todo.is_empty() {
+                // C# 1874-1881：无缺封面 → 信息框
+                let text = if installed_only {
+                    "本机已安装的游戏都已有封面，也没有需要更新的手工获取游戏。"
+                } else {
+                    "所有游戏都已有封面，也没有需要更新的手工获取游戏。"
+                };
+                let mut st = f5_shared.lock().unwrap_or_else(|e| e.into_inner());
+                st.modal = Some(ModalData {
+                    caption: "获取封面".to_string(),
+                    text: text.to_string(),
+                    yes_no: false,
+                    warn: false,
+                    tag: None,
+                });
+                st.dirty = true;
+            } else if todo.len() > 20 {
+                // C# 1947-1955：>20 个先 YesNo 确认（dupNote/upNote 分支拼接）
+                let dup_note = plan.has_dups;
+                let manual_count = plan.manual_update.len();
+                let mut text = format!(
+                    "{}中将从 Steam 获取 {} 个游戏的封面，可能需要几分钟。\n获取不到的游戏会使用自动生成的封面。",
+                    if installed_only { "本机已安装的游戏" } else { "所有游戏" },
+                    plan.missing.len(),
+                );
+                if dup_note {
+                    text.push_str("\n检测到部分游戏共用了同一张封面，将一并重新获取。");
+                }
+                if manual_count > 0 {
+                    text.push_str(&format!(
+                        "\n其中 {manual_count} 个是之前手工获取的游戏，将按记录的 Steam 信息静默更新；找不到的会保持原有封面和名称不变。"
+                    ));
+                }
+                text.push_str("\n\n是否继续？");
+                let mut st = f5_shared.lock().unwrap_or_else(|e| e.into_inner());
+                st.modal = Some(ModalData {
+                    caption: "获取封面".to_string(),
+                    text,
+                    yes_no: true,
+                    warn: false,
+                    tag: Some(ModalTag::MissingCoverConfirm(todo)),
+                });
+                st.dirty = true;
+            } else {
+                do_missing_start = Some(todo);
+            }
+        }
+        if let Some(pairs) = do_missing_start {
+            // C# FetchCovers(todo, false) 1977：ProgressForm + 后台批量抓取（可取消）。
+            // 偏差（记入提交信息）：不复用 fetch_covers（其进度回调跨线程），手写循环。
+            let dir = f5_dir.clone().unwrap_or_default();
+            let cancel = Arc::new(AtomicBool::new(false));
+            {
+                let mut st = f5_shared.lock().unwrap_or_else(|e| e.into_inner());
+                st.busy = true;
+                st.progress = Some(ProgressData {
+                    title: "正在从 Steam 获取封面...".to_string(),
+                    text: String::new(),
+                    done: 0,
+                    total: pairs.len(),
+                    cancel: Some(Arc::clone(&cancel)),
+                });
+                st.dirty = true;
+            }
+            let tx_c = menu_tx.clone();
+            std::thread::spawn(move || {
+                let mut names: Vec<(String, String)> = Vec::new();
+                let fetcher = match http::HttpFetcher::new() {
+                    Ok(f) => f,
+                    Err(_) => {
+                        let _ = tx_c.send(UiEvent::CoverBatch(names));
+                        return;
+                    }
+                };
+                let cdir = covers::covers_dir(&dir);
+                let _ = std::fs::create_dir_all(&cdir);
+                let mut ids = covers::load_cover_ids(&covers::cover_ids_path(&cdir));
+                let (mut done, mut ok) = (0usize, 0usize);
+                for (g, cn) in &pairs {
+                    if cancel.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    // C# FetchCovers 单游戏：英文名搜；失败且 cn 有效再按中文名搜（2006）。
+                    let mut got = covers::try_fetch_steam_cover(&fetcher, &cdir, g, g, &mut ids);
+                    if got.is_none() {
+                        if let Some(c) = cn.as_deref().filter(|c| !c.is_empty() && *c != g.as_str()) {
+                            got = covers::try_fetch_steam_cover(&fetcher, &cdir, g, c, &mut ids);
+                        }
+                    }
+                    if let Some(o) = got {
+                        ok += 1;
+                        if let Some(c) = o.cn {
+                            names.push((g.clone(), c));
+                        }
+                    }
+                    done += 1;
+                    let _ = tx_c.send(UiEvent::BatchStep(done, g.clone(), ok, "成功"));
+                }
+                // 收尾复用 CoverBatch：save _cover_names + 更新 rows.cn + 重扫。
+                let _ = tx_c.send(UiEvent::CoverBatch(names));
             });
         }
     };
@@ -2868,6 +3442,10 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
         ctx_menu: st
             .ctx_menu
             .map(|(x, y)| CtxMenuFrame { items: menu_items(), x, y }),
+        // 工具栏三菜单弹层（锚点 x 在点击时取自按钮 rect，y 恒为 TOOLBAR_H）
+        tb_menu: st
+            .tb_menu
+            .map(|(kind, x)| CtxMenuFrame { items: tb_menu_items(kind), x, y: TOOLBAR_H }),
         modal: st.modal.as_ref().map(|m| ModalFrame {
             caption: m.caption.clone(),
             text: m.text.clone(),
@@ -2887,6 +3465,15 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
             text: p.text.clone(),
             done: p.done,
             total: p.total,
+        }),
+        // 安装路径设置对话框（C# ConfigureGamePaths 2941；文本框焦点恒在 → 插入符常亮）
+        paths: st.paths_dlg.as_ref().map(|d| PathsFrame {
+            caption: "安装路径设置".to_string(),
+            lines: d.lines.clone(),
+            caret_line: d.caret_line,
+            caret_col: d.caret_col,
+            caret_on: st.caret_on,
+            scroll: d.scroll,
         }),
         // C# ShowFlingInfo 3456：文件列表两列（修改器文件 / 日期 yyyy-MM-dd）
         fling: st.fling_dlg.as_ref().map(|d| FlingFrame {

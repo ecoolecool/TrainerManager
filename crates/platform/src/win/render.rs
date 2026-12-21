@@ -166,6 +166,23 @@ pub struct ProgressFrame {
     pub total: usize,
 }
 
+/// 安装路径设置对话框一帧快照（C# ConfigureGamePaths 2941；窗口内 overlay 实现）。
+#[derive(Clone)]
+pub struct PathsFrame {
+    /// 标题栏文字（"安装路径设置"）。
+    pub caption: String,
+    /// 多行文本内容（C# txt Multiline；app 已剥 BOM）。
+    pub lines: Vec<String>,
+    /// 插入符所在行。
+    pub caret_line: usize,
+    /// 插入符所在列（字符下标）。
+    pub caret_col: usize,
+    /// 插入符闪烁相位（聚焦时恒显示，恒真）。
+    pub caret_on: bool,
+    /// 文本区滚动量（逻辑像素）。
+    pub scroll: f32,
+}
+
 /// FLiNG 信息对话框文件列表行（app 侧已把日期格式化为 "yyyy-MM-dd"，空 = 无日期）。
 #[derive(Clone)]
 pub struct FlingFileRow {
@@ -220,6 +237,9 @@ pub struct FrameSnapshot {
     pub sb_drag: Option<u8>,
     /// 右键菜单（None = 不画；盖在所有面板之上）。
     pub ctx_menu: Option<CtxMenuFrame>,
+    /// 工具栏按钮弹层菜单（None = 不画；目录选择/修改器更新/获取封面，
+    /// C# ShowDirOptionsMenu 1825 等；复用 CtxMenuFrame 绘制）。
+    pub tb_menu: Option<CtxMenuFrame>,
     /// FLiNG 信息对话框（None = 不画；C# ShowFlingInfo，overlay 实现，
     /// 画在右键菜单之后、模态之前——确认模态盖在弹窗上）。
     pub fling: Option<FlingFrame>,
@@ -229,6 +249,8 @@ pub struct FrameSnapshot {
     pub input: Option<InputFrame>,
     /// 进度对话框（None = 不画；期间仅"取消"/✕ 可点，C# ShowDialog 语义）。
     pub progress: Option<ProgressFrame>,
+    /// 安装路径设置对话框（None = 不画；C# ConfigureGamePaths，多行文本编辑态）。
+    pub paths: Option<PathsFrame>,
 }
 
 #[derive(Debug)]
@@ -260,6 +282,11 @@ use tm_core::view::SORT_OPTIONS;
 
 const BADGE_W: f32 = 30.0;
 const BADGE_H: f32 = 16.0;
+
+/// 工具栏 primary 按钮（C# MakeButton 1160-1176：蓝渐变 0x2189FF→0x0A6FE0 取纯色）。
+const PRIMARY: Color = Color(0x21, 0x89, 0xFF);
+/// primary 按钮悬停（C# 1173：MouseOverBackColor 0x47A4FF）。
+const PRIMARY_HOVER: Color = Color(0x47, 0xA4, 0xFF);
 
 /// 悬停命中测试（逻辑像素坐标；渲染层自算，与 app 输入只传鼠标位置）。
 fn hovered(mouse: Option<(f32, f32)>, x: f32, y: f32, w: f32, h: f32) -> bool {
@@ -617,6 +644,10 @@ impl Gfx {
             if let Some(cm) = &frame.ctx_menu {
                 self.draw_ctx_menu(&rt, cm, s, client_w / s, client_h / s, frame.mouse);
             }
+            // 工具栏按钮弹层菜单（C# ShowDirOptionsMenu 等，ContextMenuStrip 同款）
+            if let Some(tm) = &frame.tb_menu {
+                self.draw_ctx_menu(&rt, tm, s, client_w / s, client_h / s, frame.mouse);
+            }
             // FLiNG 信息对话框（C# ShowFlingInfo；确认模态在其上）
             if let Some(fd) = &frame.fling {
                 self.draw_fling(&rt, fd, s, client_w / s, client_h / s, frame.mouse);
@@ -632,6 +663,10 @@ impl Gfx {
             // 进度对话框（C# ProgressForm）
             if let Some(f) = &frame.progress {
                 self.draw_progress(&rt, f, s, client_w / s, client_h / s, frame.mouse);
+            }
+            // 安装路径设置对话框（C# ConfigureGamePaths 2941）
+            if let Some(f) = &frame.paths {
+                self.draw_paths(&rt, f, s, client_w / s, client_h / s, frame.mouse);
             }
 
             hr = rt.EndDraw(None, None);
@@ -1406,6 +1441,20 @@ impl Gfx {
             self.stroke_round(rt, r.x * s, r.y * s, r.w * s, r.h * s, 4.0 * s, pal.btn_border);
             self.draw_text_c(rt, "目录选择", &self.center_fmt, r.x * s, r.y * s, r.w * s, r.h * s, pal.text);
         }
+        // 游戏修改器更新（C# 655：primary=true，蓝色胶囊 MakeButton 1160-1176）
+        if let Some(r) = lay.update {
+            let hov = hovered(self.frame.mouse, r.x, r.y, r.w, r.h);
+            let bg = if hov { PRIMARY_HOVER } else { PRIMARY };
+            self.fill_round(rt, r.x * s, r.y * s, r.w * s, r.h * s, 4.0 * s, bg);
+            self.draw_text_c(rt, "游戏修改器更新", &self.center_fmt, r.x * s, r.y * s, r.w * s, r.h * s, pal.sel_text);
+        }
+        // 获取游戏封面（C# 659）
+        if let Some(r) = lay.cover {
+            let bg = if hovered(self.frame.mouse, r.x, r.y, r.w, r.h) { pal.btn_hover } else { pal.btn_bg };
+            self.fill_round(rt, r.x * s, r.y * s, r.w * s, r.h * s, 4.0 * s, bg);
+            self.stroke_round(rt, r.x * s, r.y * s, r.w * s, r.h * s, 4.0 * s, pal.btn_border);
+            self.draw_text_c(rt, "获取游戏封面", &self.center_fmt, r.x * s, r.y * s, r.w * s, r.h * s, pal.text);
+        }
         if let Some(r) = lay.fling {
             let bg = if hovered(self.frame.mouse, r.x, r.y, r.w, r.h) { pal.btn_hover } else { pal.btn_bg };
             self.fill_round(rt, r.x * s, r.y * s, r.w * s, r.h * s, 4.0 * s, bg);
@@ -1766,6 +1815,100 @@ impl Gfx {
             self.fill_round(rt, b.x * s, b.y * s, fw * s, b.h * s, b.h / 2.0 * s, pal.accent);
         }
         // 取消（C# btnCancel：只置 Canceled，不关框——✕ 才关；Rust 侧两者都关，偏差记提交信息）
+        self.draw_plain_btn(rt, "取消", lay.btn_cancel, s, mouse);
+    }
+
+    // ---- 安装路径设置对话框（C# ConfigureGamePaths 2941；窗口内 overlay，几何对齐） ----
+
+    fn draw_paths(
+        &self,
+        rt: &ID2D1RenderTarget,
+        f: &PathsFrame,
+        s: f32,
+        client_w: f32,
+        client_h: f32,
+        mouse: Option<(f32, f32)>,
+    ) {
+        use crate::win::layout::{est_text_w, paths_layout, INPUT_FONT, PATHS_LINE_H};
+        let pal = self.frame.palette;
+        let lay = paths_layout(client_w, client_h);
+        self.draw_overlay_chrome(rt, &f.caption, lay.x, lay.y, lay.cw, lay.ch, lay.close, s, mouse);
+        // 粗体标题（C# lblTitle 16,12，9.75pt Bold）
+        self.draw_text(
+            rt,
+            "检索非平台 / 第三方安装的游戏（PC 标记）",
+            &self.bold_fmt,
+            lay.title.x * s,
+            lay.title.y * s,
+            lay.title.w * s,
+            18.0 * s,
+            pal.text,
+        );
+        // 提示两行（C# lblHint 16,38，ColSubText）
+        self.draw_text(
+            rt,
+            "每行填写一个游戏安装根目录，程序会检索其中的一级游戏文件夹，",
+            &self.body_fmt,
+            lay.hint.x * s,
+            lay.hint.y * s,
+            lay.hint.w * s,
+            18.0 * s,
+            pal.sub_text,
+        );
+        self.draw_text(
+            rt,
+            "与修改器对应的游戏将显示 PC 标记。例如：D:\\Games",
+            &self.body_fmt,
+            lay.hint.x * s,
+            (lay.hint.y + 18.0) * s,
+            lay.hint.w * s,
+            18.0 * s,
+            pal.sub_text,
+        );
+        // 多行文本区（C# txt 16,78,428×120：ColInputBg 底 + FixedSingle 1px 边框）
+        let t = lay.txt;
+        self.fill_rect(rt, t.x * s, t.y * s, t.w * s, t.h * s, pal.input_bg);
+        self.stroke_round(rt, t.x * s, t.y * s, t.w * s, t.h * s, 0.0, pal.border);
+        let max_scroll = ((f.lines.len() as f32) * PATHS_LINE_H - t.h).max(0.0);
+        let scroll = f.scroll.clamp(0.0, max_scroll);
+        unsafe {
+            let clip = rect_f(t.x * s, t.y * s, t.w * s, t.h * s);
+            rt.PushAxisAlignedClip(&clip as *const _, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        for (i, line) in f.lines.iter().enumerate() {
+            let y = t.y + 2.0 + i as f32 * PATHS_LINE_H - scroll;
+            if y + PATHS_LINE_H <= t.y || y >= t.y + t.h {
+                continue;
+            }
+            self.draw_text(
+                rt,
+                line,
+                &self.body_fmt,
+                (t.x + 4.0) * s,
+                y * s,
+                (t.w - 8.0) * s,
+                16.0 * s,
+                pal.text,
+            );
+            // 插入符（当前行；对话框常聚焦，闪烁相位由 app 驱动）
+            if i == f.caret_line && f.caret_on {
+                let prefix: String = line.chars().take(f.caret_col).collect();
+                let cx = t.x + 4.0 + est_text_w(&prefix, INPUT_FONT);
+                self.fill_rect(
+                    rt,
+                    cx * s,
+                    (y + 1.0) * s,
+                    if s > 1.0 { s } else { 1.0 },
+                    (PATHS_LINE_H - 2.0) * s,
+                    pal.text,
+                );
+            }
+        }
+        unsafe {
+            rt.PopAxisAlignedClip();
+        }
+        // 按钮：保存并检索 / 取消（次级样式，C# 268,214 / 364,214）
+        self.draw_plain_btn(rt, "保存并检索", lay.btn_ok, s, mouse);
         self.draw_plain_btn(rt, "取消", lay.btn_cancel, s, mouse);
     }
 

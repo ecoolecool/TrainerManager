@@ -671,6 +671,53 @@ pub fn fling_row_at(lay: &FlingLayout, y: f32, scroll: f32, count: usize) -> Opt
     }
 }
 
+// ---- 安装路径设置对话框（C# ConfigureGamePaths 2941：FixedDialog 460×260） ----
+// 偏差（记入提交信息）：C# 是 CenterParent 独立窗；这里为主窗口内 overlay。
+// C# 纯客户区坐标 (16,12)/(16,38)/(16,78,428×120)/(268,214)/(364,214) → 整体 +MODAL_TITLE_H。
+
+/// 对话框宽（C# ClientSize.Width = 460）。
+pub const PATHS_W: f32 = 460.0;
+/// 正文高（C# ClientSize.Height = 260，不含标题栏）。
+pub const PATHS_H: f32 = 260.0;
+/// 多行文本行高（C# TextBox 9pt，这里与正文行距一致）。
+pub const PATHS_LINE_H: f32 = 18.0;
+
+/// 安装路径对话框几何：close = ✕；title = 粗体标题行；hint = 提示两行；
+/// txt = 多行文本区；btn_ok = "保存并检索"；btn_cancel = "取消"。
+pub struct PathsLayout {
+    pub x: f32,
+    pub y: f32,
+    pub cw: f32,
+    pub ch: f32,
+    pub close: Rect,
+    pub title: Rect,
+    pub hint: Rect,
+    pub txt: Rect,
+    pub btn_ok: Rect,
+    pub btn_cancel: Rect,
+}
+
+/// 安装路径对话框布局：固定 460×292（32 标题 + 260 正文），居中。
+pub fn paths_layout(client_w: f32, client_h: f32) -> PathsLayout {
+    let cw = PATHS_W;
+    let ch = MODAL_TITLE_H + PATHS_H;
+    let x = ((client_w - cw) / 2.0).max(0.0);
+    let y = ((client_h - ch) / 2.0).max(0.0);
+    let top = y + MODAL_TITLE_H;
+    PathsLayout {
+        x,
+        y,
+        cw,
+        ch,
+        close: Rect::new(x + cw - 36.0, y + 4.0, 30.0, 24.0),
+        title: Rect::new(x + 16.0, top + 12.0, cw - 32.0, 18.0),
+        hint: Rect::new(x + 16.0, top + 38.0, cw - 32.0, 36.0),
+        txt: Rect::new(x + 16.0, top + 78.0, 428.0, 120.0),
+        btn_ok: Rect::new(x + 268.0, top + 214.0, 90.0, 30.0),
+        btn_cancel: Rect::new(x + 364.0, top + 214.0, 80.0, 30.0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -969,6 +1016,25 @@ mod tests {
         assert!((lay.bar.w - 388.0).abs() < 0.01 && (lay.bar.h - 12.0).abs() < 0.01);
         assert!((lay.btn_cancel.y - (lay.y + 108.0)).abs() < 0.01);
         assert!(lay.btn_cancel.bottom() < lay.y + lay.ch, "取消钮不出框");
+        assert!((lay.close.x - (lay.x + lay.cw - 36.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn paths_layout_geometry() {
+        let lay = paths_layout(1084.0, 721.0);
+        assert!((lay.cw - 460.0).abs() < 0.01);
+        assert!((lay.ch - 292.0).abs() < 0.01, "32 标题 + 260 正文");
+        assert!(((lay.x + lay.cw / 2.0) - 542.0).abs() < 0.5);
+        assert!(((lay.y + lay.ch / 2.0) - 360.5).abs() < 0.5);
+        // C# 客户区坐标 + 32：title(16,44) hint(16,70) txt(16,110,428×120)
+        assert!((lay.title.y - (lay.y + 44.0)).abs() < 0.01);
+        assert!((lay.hint.y - (lay.y + 70.0)).abs() < 0.01);
+        assert!((lay.txt.y - (lay.y + 110.0)).abs() < 0.01);
+        assert!((lay.txt.w - 428.0).abs() < 0.01 && (lay.txt.h - 120.0).abs() < 0.01);
+        // 按钮：保存并检索(268,246,90×30) 取消(364,246,80×30)，都在框内
+        assert!((lay.btn_ok.y - (lay.y + 246.0)).abs() < 0.01);
+        assert!((lay.btn_cancel.x - (lay.x + 364.0)).abs() < 0.01);
+        assert!(lay.btn_cancel.bottom() <= lay.y + lay.ch);
         assert!((lay.close.x - (lay.x + lay.cw - 36.0)).abs() < 0.01);
     }
 }

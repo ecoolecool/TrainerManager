@@ -1,9 +1,12 @@
 //! 主窗口顶部工具栏：布局、状态、命中测试（纯逻辑，可单测）。
 //! 控件位置对齐 C# v5.33 主工具栏（TrainerManager.cs 619-666）：
-//! 搜索(52,14,192) + ✕(221,15,21) + 时间下拉(276,14,102) + 刷新(494) + FLiNG主页(872)。
+//! 搜索(52,14,192) + ✕(221,15,21) + 时间下拉(276,14,102) + 刷新(494) +
+//! 目录选择(560) + 游戏修改器更新(650, 蓝色胶囊) + 获取游戏封面(766) + FLiNG主页(872)。
 //! v5.32 布局注：排序控件在右侧面板（文件列表视图），随该视图一并实现。
-//! 本批控件中"目录选择/游戏修改器更新/获取游戏封面/外观主题"需要各自的
-//! 菜单/对话框/重启流程，下一批接线；此处只落可交互的搜索、时间筛选、刷新、FLiNG主页。
+//! v0.7.0：目录选择/游戏修改器更新/获取游戏封面三按钮已接线（各自弹菜单，
+//! C# ShowDirOptionsMenu 1825 / ShowUpdateOptionsMenu 1841 / ShowCoverOptionsMenu 1809）。
+//! 布局偏差：位置/宽度取 C# 原值（60/84/110/100/78），x 右移 10px（660/776/882）
+//! 拉开按钮间距；"游戏修改器更新"7 字需要 110px 宽，不能统一缩窄。
 use tm_core::view::DateFilter;
 
 /// 工具栏高度（逻辑像素）。
@@ -69,8 +72,12 @@ pub enum ToolbarTarget {
     DateCombo,
     DateItem(usize),
     Refresh,
-    /// 目录选择（C# btnDirSelect 658：弹菜单；本批直接打开文件夹对话框）
+    /// 目录选择（C# btnDirSelect 658 → ShowDirOptionsMenu 弹菜单）
     DirSelect,
+    /// 游戏修改器更新（C# btnUpdate 650 → ShowUpdateOptionsMenu 弹菜单）
+    Update,
+    /// 获取游戏封面（C# btnCover 766 → ShowCoverOptionsMenu 弹菜单）
+    Cover,
     Fling,
 }
 
@@ -84,8 +91,12 @@ pub enum ToolbarAction {
     ToggleDate,
     PickDate(usize),
     Refresh,
-    /// 打开文件夹选择对话框（C# ChangeDir）
-    PickDir,
+    /// 弹"目录选择"菜单（C# ShowDirOptionsMenu 1825：游戏安装目录/修改器存放目录）
+    DirMenu,
+    /// 弹"游戏修改器更新"菜单（C# ShowUpdateOptionsMenu 1841）
+    UpdateMenu,
+    /// 弹"获取游戏封面"菜单（C# ShowCoverOptionsMenu 1809）
+    CoverMenu,
     OpenFling,
 }
 
@@ -98,6 +109,8 @@ pub struct ToolbarLayout {
     pub date_items: Vec<Rect>,
     pub refresh: Option<Rect>,
     pub dir_select: Option<Rect>,
+    pub update: Option<Rect>,
+    pub cover: Option<Rect>,
     pub fling: Option<Rect>,
 }
 
@@ -115,12 +128,16 @@ impl ToolbarLayout {
             .map(|(i, _)| Rect::new(date_combo.x, TOOLBAR_H + i as f32 * ITEM_H, DROP_W, ITEM_H))
             .collect();
         // 刷新（C# 654：494,13,60）
-        let refresh = btn_rect(494.0, client_w);
-        // 目录选择（C# 658：560,13,84；统一按钮宽 80 后右移避免与刷新重叠）
-        let dir_select = btn_rect(580.0, client_w);
+        let refresh = btn_rect(494.0, 60.0, client_w);
+        // 目录选择（C# 658：560,13,84）
+        let dir_select = btn_rect(580.0, 84.0, client_w);
+        // 游戏修改器更新（C# 655：650,13,110，蓝色胶囊 primary）
+        let update = btn_rect(660.0, 110.0, client_w);
+        // 获取游戏封面（C# 659：766,13,100）
+        let cover = btn_rect(776.0, 100.0, client_w);
         // FLiNG 主页（C# 662：872,13,78）——窗口太窄时不画也不命中
-        let fling = btn_rect(872.0, client_w);
-        ToolbarLayout { search_box, clear_btn, date_combo, date_items, refresh, dir_select, fling }
+        let fling = btn_rect(882.0, 78.0, client_w);
+        ToolbarLayout { search_box, clear_btn, date_combo, date_items, refresh, dir_select, update, cover, fling }
     }
 
     /// 命中测试：先判下拉弹层（若在展开态由调用方传入 items），再判工具栏本体。
@@ -152,6 +169,16 @@ impl ToolbarLayout {
                 return Some(ToolbarTarget::DirSelect);
             }
         }
+        if let Some(r) = &self.update {
+            if r.contains(x, y) {
+                return Some(ToolbarTarget::Update);
+            }
+        }
+        if let Some(r) = &self.cover {
+            if r.contains(x, y) {
+                return Some(ToolbarTarget::Cover);
+            }
+        }
         if let Some(r) = &self.fling {
             if r.contains(x, y) {
                 return Some(ToolbarTarget::Fling);
@@ -161,13 +188,12 @@ impl ToolbarLayout {
     }
 }
 
-/// 固定 x 起点按钮；超出客户区（留 8px 边距）返回 None（不画不命中）。
-fn btn_rect(x: f32, client_w: f32) -> Option<Rect> {
-    const W: f32 = 80.0; // 刷新 60 / FLiNG 78 取统一 80 保证间距一致
-    if x + W > client_w - 8.0 {
+/// 固定 x/宽按钮；超出客户区（留 8px 边距）返回 None（不画不命中）。
+fn btn_rect(x: f32, w: f32, client_w: f32) -> Option<Rect> {
+    if x + w > client_w - 8.0 {
         None
     } else {
-        Some(Rect::new(x, CTRL_Y, W, CTRL_H))
+        Some(Rect::new(x, CTRL_Y, w, CTRL_H))
     }
 }
 
@@ -218,7 +244,9 @@ impl ToolbarState {
                 ToolbarAction::PickDate(i)
             }
             ToolbarTarget::Refresh => ToolbarAction::Refresh,
-            ToolbarTarget::DirSelect => ToolbarAction::PickDir,
+            ToolbarTarget::DirSelect => ToolbarAction::DirMenu,
+            ToolbarTarget::Update => ToolbarAction::UpdateMenu,
+            ToolbarTarget::Cover => ToolbarAction::CoverMenu,
             ToolbarTarget::Fling => ToolbarAction::OpenFling,
         }
     }
@@ -297,12 +325,17 @@ mod tests {
         assert_eq!(l.date_combo, Rect::new(276.0, 11.0, 102.0, 26.0));
         assert_eq!(l.date_items.len(), 5);
         assert!(l.refresh.is_some() && l.dir_select.is_some() && l.fling.is_some());
+        // v0.7.0 三菜单按钮：C# 原宽（110/100/78），x 右移 10px 拉开间距
+        assert_eq!(l.update, Some(Rect::new(660.0, 11.0, 110.0, 26.0)));
+        assert_eq!(l.cover, Some(Rect::new(776.0, 11.0, 100.0, 26.0)));
+        assert_eq!(l.fling, Some(Rect::new(882.0, 11.0, 78.0, 26.0)));
     }
 
     #[test]
     fn narrow_window_hides_right_buttons() {
         let l = ToolbarLayout::compute(900.0);
-        assert!(l.fling.is_none(), "900px 宽时 FLiNG(872+80) 放不下");
+        assert!(l.fling.is_none(), "900px 宽时 FLiNG(882+78) 放不下");
+        assert!(l.update.is_some() && l.cover.is_some());
         let l = ToolbarLayout::compute(1000.0);
         assert!(l.refresh.is_some());
     }
@@ -316,6 +349,8 @@ mod tests {
         assert_eq!(l.hit(300.0, 20.0, false), Some(ToolbarTarget::DateCombo));
         assert_eq!(l.hit(520.0, 20.0, false), Some(ToolbarTarget::Refresh));
         assert_eq!(l.hit(600.0, 20.0, false), Some(ToolbarTarget::DirSelect));
+        assert_eq!(l.hit(690.0, 20.0, false), Some(ToolbarTarget::Update));
+        assert_eq!(l.hit(800.0, 20.0, false), Some(ToolbarTarget::Cover));
         assert_eq!(l.hit(900.0, 20.0, false), Some(ToolbarTarget::Fling));
         assert_eq!(l.hit(700.0, 400.0, false), None);
     }
