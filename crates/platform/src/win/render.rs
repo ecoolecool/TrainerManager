@@ -116,6 +116,28 @@ pub struct ListFrame {
     pub selected: Option<usize>,
 }
 
+/// 右键菜单一帧快照（C# lstGames ContextMenuStrip；窗口内 overlay 实现，
+/// 偏差记入提交信息：不是 OS 级弹出菜单）。
+#[derive(Clone)]
+pub struct CtxMenuFrame {
+    /// (文字, 是否分隔条)——与 app 的动作下标一一对应。
+    pub items: Vec<(String, bool)>,
+    /// 期望弹出点（右键处，逻辑像素）。
+    pub x: f32,
+    pub y: f32,
+}
+
+/// DarkMsg 模态框一帧快照（C# DarkMsgForm；窗口内 overlay 实现）。
+#[derive(Clone)]
+pub struct ModalFrame {
+    pub caption: String,
+    pub text: String,
+    /// 是/否 双按钮；false = 单"确定"。
+    pub yes_no: bool,
+    /// true = 警告（橙三角+!）；false = 信息（蓝圆+i）。
+    pub warn: bool,
+}
+
 /// 一帧不可变快照：主线程泵消息，渲染只读快照（契约 §4 线程模型）。
 #[derive(Clone)]
 pub struct FrameSnapshot {
@@ -137,6 +159,10 @@ pub struct FrameSnapshot {
     pub mouse: Option<(f32, f32)>,
     /// 正在拖拽 thumb 的滚动条（0 = 左游戏列表，1 = 右文件列表；拖拽中 thumb 用 ColThumbHi）。
     pub sb_drag: Option<u8>,
+    /// 右键菜单（None = 不画；盖在所有面板之上）。
+    pub ctx_menu: Option<CtxMenuFrame>,
+    /// DarkMsg 模态框（None = 不画；最顶层，期间其余输入被 app 忽略）。
+    pub modal: Option<ModalFrame>,
 }
 
 #[derive(Debug)]
@@ -203,6 +229,12 @@ pub struct Gfx {
     bold_fmt: IDWriteTextFormat,
     /// 粗体 10.5px 居中（pill 徽章文字）。
     pill_fmt: IDWriteTextFormat,
+    /// 常规 13px（DarkMsg 正文，C# 9.75pt）。
+    body_fmt: IDWriteTextFormat,
+    /// 粗体 15px 居中（警告图标 "!"，C# 11pt Bold）。
+    bang_fmt: IDWriteTextFormat,
+    /// Georgia 粗斜体 17px 居中（信息图标 "i"，C# 13pt BoldItalic）。
+    georgia_fmt: IDWriteTextFormat,
     rt: Option<ID2D1HwndRenderTarget>,
     hwnd: HWND,
     monitor: GfxMonitor,
@@ -303,6 +335,51 @@ impl Gfx {
             pill_fmt
                 .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)
                 .map_err(|e| GfxError::Init(format!("SetParagraphAlignment pill: {e}")))?;
+            // 常规 13px（DarkMsg 正文）
+            let body_fmt = dw
+                .CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    13.0,
+                    w!("zh-cn"),
+                )
+                .map_err(|e| GfxError::Init(format!("CreateTextFormat body: {e}")))?;
+            body_fmt
+                .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)
+                .map_err(|e| GfxError::Init(format!("SetParagraphAlignment body: {e}")))?;
+            // 粗体 15px 居中（警告三角里的 "!"）
+            let bang_fmt = dw
+                .CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    15.0,
+                    w!("zh-cn"),
+                )
+                .map_err(|e| GfxError::Init(format!("CreateTextFormat bang: {e}")))?;
+            bang_fmt
+                .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)
+                .map_err(|e| GfxError::Init(format!("SetTextAlignment bang: {e}")))?;
+            // Georgia 粗斜体 17px 居中（信息圆里的 "i"）
+            let georgia_fmt = dw
+                .CreateTextFormat(
+                    w!("Georgia"),
+                    None,
+                    DWRITE_FONT_WEIGHT_BOLD,
+                    DWRITE_FONT_STYLE_ITALIC,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    17.0,
+                    w!("zh-cn"),
+                )
+                .map_err(|e| GfxError::Init(format!("CreateTextFormat georgia: {e}")))?;
+            georgia_fmt
+                .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)
+                .map_err(|e| GfxError::Init(format!("SetTextAlignment georgia: {e}")))?;
 
             let dpi = GetDpiForWindow(hwnd);
             let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
@@ -314,6 +391,9 @@ impl Gfx {
                 center_fmt,
                 bold_fmt,
                 pill_fmt,
+                body_fmt,
+                bang_fmt,
+                georgia_fmt,
                 rt: None,
                 hwnd,
                 monitor: GfxMonitor::new(),
@@ -466,6 +546,14 @@ impl Gfx {
             // 顶部工具栏（时间下拉弹层盖在内容之上）
             if let Some(tb) = &frame.toolbar {
                 self.draw_toolbar(&rt, tb, s);
+            }
+            // 右键菜单（overlay 最上层，C# ContextMenuStrip）
+            if let Some(cm) = &frame.ctx_menu {
+                self.draw_ctx_menu(&rt, cm, s, client_w / s, client_h / s, frame.mouse);
+            }
+            // DarkMsg 模态框（最顶层；C# DarkMsgForm）
+            if let Some(md) = &frame.modal {
+                self.draw_modal(&rt, md, s, client_w / s, client_h / s, frame.mouse);
             }
 
             hr = rt.EndDraw(None, None);
@@ -1269,6 +1357,166 @@ impl Gfx {
             let n = lay.date_items.len() as f32;
             let ir = lay.date_items[0];
             self.stroke_round(rt, ir.x * s, ir.y * s, ir.w * s, n * ir.h * s, 2.0 * s, pal.btn_border);
+        }
+    }
+
+    // ---- 右键菜单（C# AttachGameMenu 1183：ColInputBg 底/ColText 字/DarkMenuColorTable） ----
+
+    fn draw_ctx_menu(
+        &self,
+        rt: &ID2D1RenderTarget,
+        m: &CtxMenuFrame,
+        s: f32,
+        client_w: f32,
+        client_h: f32,
+        mouse: Option<(f32, f32)>,
+    ) {
+        use crate::win::layout::{menu_layout, MENU_PAD_X};
+        let pal = self.frame.palette;
+        let lay = menu_layout(&m.items, client_w, client_h, m.x, m.y);
+        // 底 + 边框（1 逻辑像素描边四边）
+        self.fill_rect(rt, lay.x * s, lay.y * s, lay.w * s, lay.h * s, pal.input_bg);
+        self.fill_rect(rt, lay.x * s, lay.y * s, lay.w * s, s, pal.border);
+        self.fill_rect(rt, lay.x * s, (lay.y + lay.h - 1.0) * s, lay.w * s, s, pal.border);
+        self.fill_rect(rt, lay.x * s, lay.y * s, s, lay.h * s, pal.border);
+        self.fill_rect(rt, (lay.x + lay.w - 1.0) * s, lay.y * s, s, lay.h * s, pal.border);
+        for (i, row) in lay.rows.iter().enumerate() {
+            let r = &row.rect;
+            if row.sep {
+                // 分隔条：居中 1px 线（左右缩进 8）
+                self.fill_rect(
+                    rt,
+                    (r.x + 8.0) * s,
+                    (r.y + r.h / 2.0 - 0.5) * s,
+                    (r.w - 16.0) * s,
+                    1.0,
+                    pal.border,
+                );
+                continue;
+            }
+            // 悬停高亮（DarkMenuColorTable：ColHoverBg）
+            if hovered(mouse, r.x, r.y, r.w, r.h) {
+                self.fill_rect(rt, r.x * s, r.y * s, r.w * s, r.h * s, pal.hover_bg);
+            }
+            self.draw_text(
+                rt,
+                &m.items[i].0,
+                &self.text_fmt,
+                (r.x + MENU_PAD_X) * s,
+                (r.y + (r.h - 16.0) / 2.0) * s,
+                (r.w - MENU_PAD_X - 8.0) * s,
+                16.0 * s,
+                pal.text,
+            );
+        }
+    }
+
+    // ---- DarkMsg 模态框（C# DarkMsgForm 4460；窗口内 overlay，几何严格对齐） ----
+
+    fn draw_modal(
+        &self,
+        rt: &ID2D1RenderTarget,
+        m: &ModalFrame,
+        s: f32,
+        client_w: f32,
+        client_h: f32,
+        mouse: Option<(f32, f32)>,
+    ) {
+        use crate::win::layout::{modal_layout, MODAL_TITLE_H};
+        let pal = self.frame.palette;
+        let lay = modal_layout(&m.text, m.yes_no, client_w, client_h);
+        // 底（ColBg）+ 1px 边框（偏差：C# 无边框独立窗口，overlay 加边框区分层次）
+        self.fill_rect(rt, lay.x * s, lay.y * s, lay.cw * s, lay.ch * s, pal.bg);
+        self.fill_rect(rt, lay.x * s, lay.y * s, lay.cw * s, s, pal.border);
+        self.fill_rect(rt, lay.x * s, (lay.y + lay.ch - 1.0) * s, lay.cw * s, s, pal.border);
+        self.fill_rect(rt, lay.x * s, lay.y * s, s, lay.ch * s, pal.border);
+        self.fill_rect(rt, (lay.x + lay.cw - 1.0) * s, lay.y * s, s, lay.ch * s, pal.border);
+        // 标题栏（C# DarkWin.AddTitleBar：高 32、固定 #17171C）
+        self.fill_rect(rt, lay.x * s, lay.y * s, lay.cw * s, MODAL_TITLE_H * s, Color(0x17, 0x17, 0x1C));
+        self.draw_text(
+            rt,
+            &m.caption,
+            &self.text_fmt,
+            (lay.x + 10.0) * s,
+            (lay.y + 8.0) * s,
+            (lay.cw - 56.0) * s,
+            16.0 * s,
+            pal.text,
+        );
+        // ✕ 关闭钮（30×24，右上 4px；悬停高亮）
+        let c = lay.close;
+        if hovered(mouse, c.x, c.y, c.w, c.h) {
+            self.fill_round(rt, c.x * s, c.y * s, c.w * s, c.h * s, 3.0 * s, pal.hover_bg);
+        }
+        self.draw_text_c(rt, "✕", &self.center_fmt, c.x * s, (c.y + 4.0) * s, c.w * s, 16.0 * s, pal.text);
+        // 图标（C# DrawIcon 4606：body(20,22) 32×32 → 屏幕 (20,54)）
+        let ic = lay.icon;
+        unsafe {
+            if m.warn {
+                // 警告：橙色三角形 + "!"（Bottom|HCenter）
+                let brush = rt
+                    .CreateSolidColorBrush(&color_f(Color(0xE8, 0xA3, 0x3D)) as *const _, None)
+                    .expect("brush");
+                if let Ok(pg) = self.factory.CreatePathGeometry() {
+                    if let Ok(sink) = pg.Open() {
+                        let p = |x: f32, y: f32| D2D_POINT_2F { x: (ic.x + x) * s, y: (ic.y + y) * s };
+                        sink.BeginFigure(p(16.0, 0.0), D2D1_FIGURE_BEGIN_FILLED);
+                        sink.AddLines(&[p(32.0, 32.0), p(0.0, 32.0)]);
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        let _ = sink.Close();
+                    }
+                    let geo: &ID2D1Geometry = &pg;
+                    let _ = rt.FillGeometry(geo, &brush, Option::<&ID2D1Brush>::None);
+                }
+                self.draw_text_c(rt, "!", &self.bang_fmt, ic.x * s, (ic.y + 12.0) * s, 32.0 * s, 18.0 * s, Color(0x1E, 0x1E, 0x23));
+            } else {
+                // 信息：ColAccent 圆 + Georgia 斜体 "i"（VerticalCenter|HCenter）
+                let brush = rt
+                    .CreateSolidColorBrush(&color_f(pal.accent) as *const _, None)
+                    .expect("brush");
+                let ell = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: (ic.x + 16.0) * s,
+                        y: (ic.y + 16.0) * s,
+                    },
+                    radiusX: 16.0 * s,
+                    radiusY: 16.0 * s,
+                };
+                rt.FillEllipse(&ell as *const _, &brush);
+                self.draw_text_c(rt, "i", &self.georgia_fmt, ic.x * s, (ic.y + 6.0) * s, 32.0 * s, 22.0 * s, Color(0xFF, 0xFF, 0xFF));
+            }
+        }
+        // 正文（13px，自动折行 420）
+        self.draw_text(
+            rt,
+            &m.text,
+            &self.body_fmt,
+            lay.text.x * s,
+            lay.text.y * s,
+            lay.text.w * s,
+            lay.text.h * s + 20.0 * s,
+            pal.text,
+        );
+        // 按钮（btns[0] = 主：确定/是；btns[1] = 否）
+        let labels = [if m.yes_no { "是" } else { "确定" }, "否"];
+        for (i, b) in lay.btns.iter().enumerate() {
+            let hov = hovered(mouse, b.x, b.y, b.w, b.h);
+            let (bg, bd, fg) = if i == 0 {
+                (
+                    if hov { Color(0x2B, 0x9B, 0xFF) } else { pal.accent },
+                    pal.accent,
+                    Color(0xFF, 0xFF, 0xFF),
+                )
+            } else {
+                (
+                    if hov { pal.btn_hover } else { pal.btn_bg },
+                    pal.btn_border,
+                    pal.text,
+                )
+            };
+            self.fill_round(rt, b.x * s, b.y * s, b.w * s, b.h * s, 4.0 * s, bg);
+            self.stroke_round(rt, b.x * s, b.y * s, b.w * s, b.h * s, 4.0 * s, bd);
+            self.draw_text_c(rt, labels[i], &self.center_fmt, b.x * s, (b.y + 7.0) * s, b.w * s, 16.0 * s, fg);
         }
     }
 }

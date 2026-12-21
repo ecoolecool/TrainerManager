@@ -268,6 +268,226 @@ impl RightBarLayout {
     }
 }
 
+// ---- 右键菜单（C# AttachGameMenu 1183：ContextMenuStrip 暗色菜单） ----
+// 偏差（记入提交信息）：菜单是窗口内 overlay，不是 OS 级弹出菜单——
+// 避免新窗口类与嵌套消息泵，视觉/交互对齐。
+
+/// 菜单项文字（C# ToolStripMenuItem 默认 9pt）。
+pub const MENU_FONT: f32 = 12.0;
+/// 菜单项高度（Windows 暗色菜单惯例）。
+pub const MENU_ITEM_H: f32 = 24.0;
+/// 分隔条占高。
+pub const MENU_SEP_H: f32 = 7.0;
+/// 菜单文字左缩进。
+pub const MENU_PAD_X: f32 = 26.0;
+/// 菜单最小宽度。
+pub const MENU_MIN_W: f32 = 150.0;
+/// 菜单上下内边距。
+pub const MENU_PAD_Y: f32 = 4.0;
+
+/// 一行菜单（sep = 分隔条，不可点）。
+pub struct MenuRow {
+    pub sep: bool,
+    pub rect: Rect,
+}
+
+/// 菜单整体几何（渲染与命中共用）。
+pub struct MenuLayout {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub rows: Vec<MenuRow>,
+}
+
+/// 估算文字宽度（无 D2D 测量时的布局近似）：
+/// CJK/全角（≥0x2E80）≈ 1em，其余 ≈ 0.55em。
+pub fn est_text_w(s: &str, font_px: f32) -> f32 {
+    s.chars()
+        .map(|c| if (c as u32) >= 0x2E80 { font_px } else { font_px * 0.55 })
+        .sum()
+}
+
+/// 菜单布局：items = (文字, 是否分隔条)；(x, y) 为期望弹出点（光标处）。
+/// 越出右/下缘时向左/上翻转（C# ContextMenuStrip 自动翻转的近似），再夹到非负。
+pub fn menu_layout(items: &[(String, bool)], client_w: f32, client_h: f32, x: f32, y: f32) -> MenuLayout {
+    let mut w = MENU_MIN_W;
+    let mut h = MENU_PAD_Y * 2.0;
+    for (t, sep) in items {
+        if *sep {
+            h += MENU_SEP_H;
+        } else {
+            h += MENU_ITEM_H;
+            w = w.max(est_text_w(t, MENU_FONT) + MENU_PAD_X + 12.0);
+        }
+    }
+    let mut x = x;
+    let mut y = y;
+    if y + h > client_h {
+        y -= h;
+    }
+    if x + w > client_w {
+        x -= w;
+    }
+    let x = x.max(0.0);
+    let y = y.max(0.0);
+    let mut rows = Vec::with_capacity(items.len());
+    let mut ry = y + MENU_PAD_Y;
+    for (_, sep) in items {
+        if *sep {
+            rows.push(MenuRow {
+                sep: true,
+                rect: Rect::new(x, ry, w, MENU_SEP_H),
+            });
+            ry += MENU_SEP_H;
+        } else {
+            rows.push(MenuRow {
+                sep: false,
+                rect: Rect::new(x, ry, w, MENU_ITEM_H),
+            });
+            ry += MENU_ITEM_H;
+        }
+    }
+    MenuLayout { x, y, w, h, rows }
+}
+
+impl MenuLayout {
+    /// 命中非分隔条行 → items 下标（含分隔条的原序列下标）。
+    pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
+        self.rows
+            .iter()
+            .enumerate()
+            .find(|(_, r)| !r.sep && r.rect.contains(x, y))
+            .map(|(i, _)| i)
+    }
+}
+
+// ---- DarkMsg 模态框（C# DarkMsgForm 4460：无边框对话框） ----
+// 偏差（记入提交信息）：实现为窗口内 overlay，不是独立窗口——
+// 布局/按钮/图标严格对齐 C# 几何。
+
+/// 标题栏高度（C# DarkWin.AddTitleBar panel 32）。
+pub const MODAL_TITLE_H: f32 = 32.0;
+/// 正文文字（C# Microsoft YaHei UI 9.75pt）。
+pub const MODAL_FONT: f32 = 13.0;
+/// 折行宽度（C# lbl.MaximumSize.Width = 420）。
+pub const MODAL_TEXT_W: f32 = 420.0;
+/// 按钮尺寸/间距（C# bw=84, bh=30, gap=12）。
+pub const MODAL_BTN_W: f32 = 84.0;
+pub const MODAL_BTN_H: f32 = 30.0;
+/// 对话框最小宽度（C# cw = max(w, 300)）。
+pub const MODAL_MIN_W: f32 = 300.0;
+
+/// DarkMsg 几何：close = ✕ 按钮；btns = [主按钮(是/确定), 次按钮(否)?]；
+/// text = 正文占区；icon = 图标 32×32。
+pub struct ModalLayout {
+    pub x: f32,
+    pub y: f32,
+    pub cw: f32,
+    pub ch: f32,
+    pub close: Rect,
+    pub btns: Vec<Rect>,
+    pub text: Rect,
+    pub icon: Rect,
+}
+
+/// 折行测量（C# MeasureWrapped 4537 移植）：token 贪心折行——
+/// CJK 逐字一个 token，连续非 CJK（<0x2E80）一个 token，空格作断点；
+/// 行高 lh = font_px + 4（C# max(font.Height-2, "国"高)），th = lines*lh + 2。
+/// 返回 (行数, 文本高 th, 最宽行宽——夹到 width)。
+pub fn wrap_text(text: &str, width: f32, font_px: f32) -> (usize, f32, f32) {
+    let lh = font_px + 4.0;
+    let mut lines = 0usize;
+    let mut maxw = 0.0f32;
+    for seg in text.split('\n') {
+        let seg = seg.trim_end_matches('\r');
+        if seg.is_empty() {
+            lines += 1;
+            continue;
+        }
+        let toks = wrap_tokens(seg);
+        let mut cur = String::new();
+        for t in &toks {
+            if cur.is_empty() {
+                cur.push_str(t);
+            } else {
+                let mut test = cur.clone();
+                test.push(' ');
+                test.push_str(t);
+                if est_text_w(&test, font_px) > width {
+                    maxw = maxw.max(est_text_w(&cur, font_px));
+                    lines += 1;
+                    cur = t.to_string();
+                } else {
+                    cur = test;
+                }
+            }
+        }
+        maxw = maxw.max(est_text_w(&cur, font_px));
+        lines += 1;
+    }
+    (lines, lines as f32 * lh + 2.0, maxw.min(width))
+}
+
+/// C# MeasureWrapped 的 token 拆分：连续非 CJK 一个词，CJK 逐字（每字独立 token），
+/// 空格/Tab 断点。
+fn wrap_tokens(seg: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false; // cur 是否为"非 CJK 词"累积中
+    let flush = |out: &mut Vec<String>, cur: &mut String, in_word: &mut bool| {
+        if !cur.is_empty() {
+            out.push(std::mem::take(cur));
+        }
+        *in_word = false;
+    };
+    for ch in seg.chars() {
+        if ch == ' ' || ch == '\t' {
+            flush(&mut out, &mut cur, &mut in_word);
+            continue;
+        }
+        if (ch as u32) < 0x2E80 {
+            if !in_word {
+                flush(&mut out, &mut cur, &mut in_word);
+                in_word = true;
+            }
+            cur.push(ch);
+        } else {
+            // CJK：每字独立 token，先冲掉已累积的词
+            flush(&mut out, &mut cur, &mut in_word);
+            out.push(ch.to_string());
+        }
+    }
+    flush(&mut out, &mut cur, &mut in_word);
+    out
+}
+
+/// DarkMsg 布局：居中于客户区；文本折行 → 尺寸 → 按钮/图标/关闭钮就位。
+/// yes_no = 是/否 双按钮（btns[0]=是·主，btns[1]=否·次）；否则单"确定"。
+pub fn modal_layout(text: &str, yes_no: bool, client_w: f32, client_h: f32) -> ModalLayout {
+    let (_, th, tw) = wrap_text(text, MODAL_TEXT_W, MODAL_FONT);
+    let n = if yes_no { 2 } else { 1 };
+    let btn_total = n as f32 * MODAL_BTN_W + (n - 1) as f32 * 12.0;
+    // C#: w = max(64+tw+24, btnW+40)；cw = max(w, 300)
+    let w = (64.0 + tw + 24.0).max(btn_total + 40.0).max(MODAL_MIN_W);
+    // C#: h = 20+th+20+bh+16；ClientSize = (cw, h+32)
+    let ch = MODAL_TITLE_H + 20.0 + th + 20.0 + MODAL_BTN_H + 16.0;
+    let x = ((client_w - w) / 2.0).max(0.0);
+    let y = ((client_h - ch) / 2.0).max(0.0);
+    let close = Rect::new(x + w - 36.0, y + 4.0, 30.0, 24.0);
+    // C# label body(64,20) → 屏幕 (64, 52)；图标 body(20,22) → (20, 54)
+    let text_rect = Rect::new(x + 64.0, y + MODAL_TITLE_H + 20.0, MODAL_TEXT_W, th + 4.0);
+    let icon = Rect::new(x + 20.0, y + MODAL_TITLE_H + 22.0, 32.0, 32.0);
+    // C# 按钮 body by = 20+th+20 → 屏幕 72+th；bx = cw-20-btnW+i*(bw+gap)
+    let by = y + MODAL_TITLE_H + 20.0 + th + 20.0;
+    let bx0 = x + w - 20.0 - btn_total;
+    let mut btns = vec![Rect::new(bx0, by, MODAL_BTN_W, MODAL_BTN_H)];
+    if yes_no {
+        btns.push(Rect::new(bx0 + MODAL_BTN_W + 12.0, by, MODAL_BTN_W, MODAL_BTN_H));
+    }
+    ModalLayout { x, y, cw: w, ch, close, btns, text: text_rect, icon }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,5 +627,91 @@ mod tests {
         assert_eq!(list.hit(list.sort_items[2].x + 5.0, list.sort_items[2].y + 5.0, true), Some(RightTarget::SortItem(2)));
         // 弹层展开但点在弹层外：不再命中下拉本体之外的东西（本体仍命中）
         assert_eq!(list.hit(list.open_dir.x + 5.0, list.open_dir.y + 5.0, true), Some(RightTarget::OpenDir));
+    }
+
+    #[test]
+    fn menu_layout_rows_and_hit() {
+        let items = vec![
+            ("添加新游戏".to_string(), false),
+            (String::new(), true),
+            ("下载最新版修改器".to_string(), false),
+        ];
+        let lay = menu_layout(&items, 1084.0, 721.0, 100.0, 200.0);
+        assert_eq!(lay.rows.len(), 3);
+        // 高度 = 上4 + 24 + 7 + 24 + 下4
+        assert!((lay.h - 63.0).abs() < 0.01);
+        assert!((lay.rows[0].rect.y - 204.0).abs() < 0.01);
+        assert!((lay.rows[2].rect.y - 235.0).abs() < 0.01);
+        // 命中：第 2 项；分隔条不可命中
+        assert_eq!(lay.hit(lay.x + 10.0, lay.rows[0].rect.y + 10.0), Some(0));
+        assert_eq!(lay.hit(lay.x + 10.0, lay.rows[2].rect.y + 10.0), Some(2));
+        assert_eq!(lay.hit(lay.x + 10.0, lay.rows[1].rect.y + 3.0), None, "分隔条不可点");
+    }
+
+    #[test]
+    fn menu_layout_flips_at_edges() {
+        let items = vec![("下载最新版修改器".to_string(), false)];
+        // 贴近右缘/下缘 → 向左/上翻转
+        let lay = menu_layout(&items, 1084.0, 721.0, 1080.0, 715.0);
+        assert!(lay.x + lay.w <= 1084.0 + 0.01);
+        assert!(lay.y + lay.h <= 721.0 + 0.01);
+        // 左上角不越负界
+        let lay2 = menu_layout(&items, 1084.0, 721.0, 0.0, 0.0);
+        assert!(lay2.x >= 0.0 && lay2.y >= 0.0);
+    }
+
+    #[test]
+    fn wrap_text_tokens_and_height() {
+        // 单行短文本
+        let (lines, th, tw) = wrap_text("已下载：abc", 420.0, 13.0);
+        assert_eq!(lines, 1);
+        assert!((th - 19.0).abs() < 0.01, "1 行 → 1*17+2");
+        assert!(tw > 0.0 && tw <= 420.0);
+        // 空文本占 1 行
+        let (lines, _, _) = wrap_text("", 420.0, 13.0);
+        assert_eq!(lines, 1);
+        // 两行（\n）
+        let (lines, th, _) = wrap_text("第一行\n第二行", 420.0, 13.0);
+        assert_eq!(lines, 2);
+        assert!((th - 36.0).abs() < 0.01);
+        // 超宽英文按词折行：20 个 "word"，窄宽必折
+        let long = vec!["word"; 20].join(" ");
+        let (lines, _, tw) = wrap_text(&long, 100.0, 13.0);
+        assert!(lines > 1);
+        assert!(tw <= 100.0 + 0.01, "最宽行夹到 width");
+        // CJK 逐字断行：200 个汉字宽 100（每字 13px → 每行 ~7 字）
+        let cjk = "游".repeat(200);
+        let (lines, _, _) = wrap_text(&cjk, 100.0, 13.0);
+        assert!(lines >= 20, "200 字至少折 20 行，实际 {lines}");
+    }
+
+    #[test]
+    fn modal_layout_geometry() {
+        // 单按钮：确定
+        let lay = modal_layout("下载完成", false, 1084.0, 721.0);
+        assert!(lay.cw >= 300.0);
+        assert_eq!(lay.btns.len(), 1);
+        // 居中
+        assert!(((lay.x + lay.cw / 2.0) - 542.0).abs() < 0.5);
+        assert!(((lay.y + lay.ch / 2.0) - 360.5).abs() < 0.5);
+        // 关闭钮在右上 (cw-36, 4)
+        assert!((lay.close.x - (lay.x + lay.cw - 36.0)).abs() < 0.01);
+        assert!((lay.close.y - (lay.y + 4.0)).abs() < 0.01);
+        // 图标 (20, 54) 32×32
+        assert!((lay.icon.x - (lay.x + 20.0)).abs() < 0.01);
+        assert!((lay.icon.y - (lay.y + 54.0)).abs() < 0.01);
+        // 双按钮：是（主·左）、否（右），y 一致
+        let lay2 = modal_layout("确定要这样做吗？", true, 1084.0, 721.0);
+        assert_eq!(lay2.btns.len(), 2);
+        assert!((lay2.btns[0].w - 84.0).abs() < 0.01);
+        assert!((lay2.btns[1].x - (lay2.btns[0].x + 96.0)).abs() < 0.01);
+        assert!((lay2.btns[0].y - lay2.btns[1].y).abs() < 0.01);
+        // 按钮在正文之下、对话框之内
+        let btn_bottom = lay2.btns[0].y + lay2.btns[0].h;
+        assert!(btn_bottom < lay2.y + lay2.ch, "按钮不出框");
+        // 长文本撑宽
+        let long = "很长的错误消息".repeat(30);
+        let lay3 = modal_layout(&long, false, 1084.0, 721.0);
+        assert!(lay3.ch > lay.ch, "多行文本更高");
     }
 }

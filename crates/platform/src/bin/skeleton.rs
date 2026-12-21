@@ -28,6 +28,8 @@ fn demo_frame(mode: ViewMode) -> FrameSnapshot {
         scroll: tm_platform::win::render::ScrollFrame::default(),
         mouse: None,
         sb_drag: None,
+        ctx_menu: None,
+        modal: None,
     }
 }
 

@@ -41,6 +41,8 @@ pub enum InputEvent {
     Char(char),
     /// WM_KEYDOWN 虚拟键码（含 F5；工具栏的退格/Esc/回车也走这里）。
     Key(u32),
+    /// 右键抬起（C# lstGames ContextMenuStrip；含客户区逻辑宽高）。
+    RCtx { x: f32, y: f32, client_w: f32, client_h: f32 },
 }
 
 /// 窗口状态：渲染器 + 可选的帧轮询回调（UI 线程内执行，必须非阻塞）。
@@ -206,6 +208,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if ptr != 0 {
                 let st = &mut *(ptr as *mut WinState);
                 (st.on_input)(InputEvent::Key(wp.0 as u32));
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            // 右键抬起 → 上下文菜单（C# lstGames.ContextMenuStrip）
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if ptr != 0 {
+                let x = (lp.0 as u16) as i16 as f32;
+                let y = ((lp.0 >> 16) as u16) as i16 as f32;
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let st = &mut *(ptr as *mut WinState);
+                let s = st.gfx.scale();
+                (st.on_input)(InputEvent::RCtx {
+                    x: x / s,
+                    y: y / s,
+                    client_w: (rc.right - rc.left) as f32 / s,
+                    client_h: (rc.bottom - rc.top) as f32 / s,
+                });
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)

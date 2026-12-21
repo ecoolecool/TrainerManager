@@ -36,13 +36,13 @@ use tm_platform::cover::decode;
 use tm_platform::theme::Palette;
 use tm_platform::win::detect::{epic_installed_names, steam_installed_appids, system_dark_mode};
 use tm_platform::win::layout::{
-    clamp_scroll, file_index_at, game_index_at, game_list_top, sb_drag, sb_geom, sb_jump,
-    tile_index_at, tiles_geom, RightBarLayout, RightTarget, FILE_HEADER_H, FILE_ROW_H,
-    GAME_ITEM_H, GAP, LEFT_W, MARGIN, RIGHTBAR_H, RIGHT_X, SB_W, STATUS_H,
+    clamp_scroll, file_index_at, game_index_at, game_list_top, menu_layout, modal_layout, sb_drag,
+    sb_geom, sb_jump, tile_index_at, tiles_geom, RightBarLayout, RightTarget, FILE_HEADER_H,
+    FILE_ROW_H, GAME_ITEM_H, GAP, LEFT_W, MARGIN, RIGHTBAR_H, RIGHT_X, SB_W, STATUS_H,
 };
 use tm_platform::win::render::{
-    FileRow, FrameSnapshot, GameItem, LeftFrame, ListFrame, RightBarFrame, ScrollFrame,
-    TileItem, ToolbarFrame, ViewMode,
+    CtxMenuFrame, FileRow, FrameSnapshot, GameItem, LeftFrame, ListFrame, ModalFrame, RightBarFrame,
+    ScrollFrame, TileItem, ToolbarFrame, ViewMode,
 };
 use tm_platform::win::toolbar::{date_idx, ToolbarAction, ToolbarLayout, ToolbarState, TOOLBAR_H};
 use tm_platform::win::window::{run_live, InputEvent};
@@ -185,13 +185,44 @@ struct UiState {
     root_path: Option<PathBuf>,
     /// 鼠标位置（逻辑像素；None = 窗口外）。悬停高亮用。
     mouse: Option<(f32, f32)>,
+    /// 右键菜单弹出位置（客户端逻辑坐标；C# lstGames ContextMenuStrip，overlay 实现）。
+    ctx_menu: Option<(f32, f32)>,
+    /// DarkMsg 模态框（None = 不显示；显示期间其余输入被吞，C# ShowDialog 语义）。
+    modal: Option<ModalData>,
+    /// 下载进行中（C# WaitCursor 等价：期间忽略全部输入，偏差记入提交信息）。
+    busy: bool,
 }
+
+/// DarkMsg 模态框数据（C# DarkMsgForm 4460；窗口内 overlay 实现）。
+#[derive(Clone)]
+struct ModalData {
+    caption: String,
+    text: String,
+    /// 是/否 双按钮；false = 单"确定"。
+    yes_no: bool,
+    /// true = 警告（橙三角）；false = 信息（蓝圆）。
+    warn: bool,
+}
+
+/// 右键菜单项（C# AttachGameMenu 1183 顺序的子集：封面/FLiNG 信息/添加新游戏
+/// 延到 v0.5.0 接线，届时按 C# 完整顺序补齐）。(文字, 是否分隔条)。
+fn menu_items() -> Vec<(String, bool)> {
+    ["下载最新版修改器", "打开 FLiNG 修改器页面", "打开修改器文件夹", "打开游戏目录"]
+        .iter()
+        .map(|s| (s.to_string(), false))
+        .collect()
+}
+
+/// C# 3269/1252 共用文案（FLiNG 缓存无链接）。
+const NO_UPDATE_MSG: &str = "该游戏还没有检查过更新，请先点击“游戏修改器更新”。";
 
 enum UiEvent {
     /// FLiNG 更新检查完成（结果已并入共享状态，这里只作重绘信号）。
     Fling,
     /// Steam appid 缓存刷新完成，行内平台可能已变化。
     Detected,
+    /// 菜单"下载最新版修改器"完成（游戏名 + 结果；成功后 poll 里刷新缓存+重扫）。
+    Download(String, Result<updates::DownloadedFile, String>),
 }
 
 fn main() {
@@ -515,6 +546,9 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
         root: root_disp.clone(),
         root_path: trainer_dir.clone(),
         mouse: None,
+        ctx_menu: None,
+        modal: None,
+        busy: false,
     }));
     let initial = {
         let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -522,6 +556,8 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
     };
     let (tx, rx) = crossbeam_channel::unbounded::<UiEvent>();
     let f5_tx = tx.clone();
+    let dl_tx = tx.clone();
+    let menu_tx = tx.clone();
 
     // 工作线程：Steam appid 刷新 + FLiNG 更新检查（离线或无目录时跳过）。
     // 契约 §4：全部网络处理都在这个线程，UI 线程只经通道取结果。
@@ -649,14 +685,68 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
 
     // poll 回调：UI 线程每 200ms 取一次通道结果，有变化才重绘
     let poll_shared = Arc::clone(&shared);
+    let poll_dir = trainer_dir.clone();
     let poll = move || -> Option<FrameSnapshot> {
         // 后台线程 panic 会毒化锁；UI 回调里不能让它级联 abort，取内层数据继续跑
         let mut st = poll_shared.lock().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
+        let mut rescan_dir: Option<PathBuf> = None;
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 UiEvent::Fling | UiEvent::Detected => changed = true,
+                UiEvent::Download(game, res) => {
+                    // C# 3344-3350：成功 → has_update=false + SaveFlingCache + MarkRecent
+                    // + Scan/ApplyFilter + "已下载"弹窗；失败 → 警告弹窗。
+                    st.busy = false;
+                    match res {
+                        Ok(d) => {
+                            if let Some(fi) = st.fling.get_mut(&game) {
+                                fi.has_update = false;
+                            }
+                            st.marks
+                                .insert(game.clone(), (BadgeKind::Upd, Local::now().date_naive()));
+                            if let Some(dir) = &poll_dir {
+                                if writable {
+                                    let _ = std::fs::write(
+                                        dir.join("_fling_updates.txt"),
+                                        updates::render_fling_cache(&st.fling),
+                                    );
+                                    let _ = std::fs::write(
+                                        dir.join("_recent_marks.txt"),
+                                        tm_core::marks::render_marks(&st.marks),
+                                    );
+                                }
+                                rescan_dir = Some(dir.clone());
+                            }
+                            st.modal = Some(ModalData {
+                                caption: "下载修改器".to_string(),
+                                text: format!(
+                                    "已下载：{}\n位置：{}",
+                                    d.file_name,
+                                    d.folder.to_string_lossy()
+                                ),
+                                yes_no: false,
+                                warn: false,
+                            });
+                        }
+                        Err(e) => {
+                            st.modal = Some(ModalData {
+                                caption: "下载修改器".to_string(),
+                                text: e,
+                                yes_no: false,
+                                warn: true,
+                            });
+                        }
+                    }
+                    changed = true;
+                }
             }
+        }
+        if let Some(dir) = rescan_dir {
+            // 下载成功后 C# Scan()：重扫把新文件收进列表（F5 等价路径）
+            drop(st);
+            refresh_scan(&poll_shared, &dir, writable, &dl_tx);
+            st = poll_shared.lock().unwrap_or_else(|e| e.into_inner());
         }
         // 搜索框聚焦时翻转光标相位并持续重绘（闪烁）
         if st.toolbar.focus_search {
@@ -681,8 +771,38 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
     let on_input = move |ev: InputEvent| {
         let mut do_refresh = false;
         let mut do_pick_dir = false;
+        let mut do_download: Option<(String, String, PathBuf)> = None;
         {
             let mut st = f5_shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = st.modal.clone() {
+                // DarkMsg 模态（C# ShowDialog：吞掉其余全部输入；✕/按钮/Enter/Esc 可关）。
+                // 偏差：不支持标题栏拖拽（C# DarkWin.AddTitleBar 有拖拽）。
+                match ev {
+                    InputEvent::Click { x, y, client_w, client_h } => {
+                        let lay = modal_layout(&m.text, m.yes_no, client_w, client_h);
+                        let hit = lay.close.contains(x, y)
+                            || lay.btns.iter().any(|b| b.contains(x, y));
+                        if hit {
+                            st.modal = None;
+                            st.dirty = true;
+                        }
+                    }
+                    InputEvent::Key(vk) if vk == 0x1B || vk == 0x0D => {
+                        // Esc = CancelButton、Enter = AcceptButton（C# 4494-4503）
+                        st.modal = None;
+                        st.dirty = true;
+                    }
+                    InputEvent::Move { x, y, .. } => {
+                        if st.mouse != Some((x, y)) {
+                            st.mouse = Some((x, y));
+                            st.dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if st.busy {
+                // C# WaitCursor：下载进行中忽略全部输入（偏差记入提交信息）
+            } else {
             match ev {
                 InputEvent::Key(vk) => {
                     if vk == 0x74 {
@@ -693,11 +813,25 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                     } else if vk == 0x0D {
                         // Enter = C# RunSelected
                         run_selected(&mut st);
-                    } else if vk == 0x1B && st.sort_open {
-                        // Esc 收起排序弹层
-                        st.sort_open = false;
-                        st.dirty = true;
+                    } else if vk == 0x1B {
+                        // Esc：先收右键菜单，再收排序弹层
+                        if st.ctx_menu.take().is_some() || st.sort_open {
+                            st.sort_open = false;
+                            st.dirty = true;
+                        }
                     }
+                }
+                InputEvent::RCtx { x, y, client_w: _, client_h } => {
+                    // C#：菜单只挂在 lstGames（左面板数据区）；其他位置右键 = 关菜单
+                    if st.sort_open {
+                        st.sort_open = false;
+                    }
+                    st.ctx_menu = if x < LEFT_W && y >= game_list_top() && y < client_h - STATUS_H {
+                        Some((x, y))
+                    } else {
+                        None
+                    };
+                    st.dirty = true;
                 }
                 InputEvent::Char(c) => {
                     if st.toolbar.on_char(c) {
@@ -705,7 +839,139 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                     }
                 }
                 InputEvent::Click { x, y, client_w, client_h } => {
-                    if y < TOOLBAR_H {
+                    if let Some((mx, my)) = st.ctx_menu {
+                        // 右键菜单已展开：任意点击先收菜单；命中行则执行动作（C# ContextMenuStrip）
+                        st.ctx_menu = None;
+                        st.dirty = true;
+                        // 弹出位置 = 触发 RCtx 时记录的那次（与渲染同源 menu_layout）
+                        let lay = menu_layout(&menu_items(), client_w, client_h, mx, my);
+                        if let Some(i) = lay.hit(x, y) {
+                            match i {
+                                // 0 下载最新版修改器（C# DownloadLatest 3264）
+                                0 => {
+                                    if let Some(g) = st.sel_game.clone() {
+                                        let link = st
+                                            .fling
+                                            .get(&g)
+                                            .map(|f| f.link.clone())
+                                            .unwrap_or_default();
+                                        if link.is_empty() {
+                                            st.modal = Some(ModalData {
+                                                caption: "下载修改器".to_string(),
+                                                text: NO_UPDATE_MSG.to_string(),
+                                                yes_no: false,
+                                                warn: false,
+                                            });
+                                        } else {
+                                            let folder = st
+                                                .rows
+                                                .iter()
+                                                .find(|r| r.game == g)
+                                                .map(|r| r.folder.clone());
+                                            match folder {
+                                                Some(folder) if folder.is_dir() => {
+                                                    st.busy = true;
+                                                    do_download = Some((g, link, folder));
+                                                }
+                                                _ => {
+                                                    st.modal = Some(ModalData {
+                                                        caption: "下载修改器".to_string(),
+                                                        text: "找不到游戏文件夹。".to_string(),
+                                                        yes_no: false,
+                                                        warn: true,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // 1 打开 FLiNG 修改器页面（C# 1240-1254：无缓存链接 → 信息弹窗）
+                                1 => {
+                                    if let Some(g) = st.sel_game.clone() {
+                                        let link = st
+                                            .fling
+                                            .get(&g)
+                                            .map(|f| f.link.clone())
+                                            .unwrap_or_default();
+                                        if link.is_empty() {
+                                            st.modal = Some(ModalData {
+                                                caption: "修改器管理器".to_string(),
+                                                text: NO_UPDATE_MSG.to_string(),
+                                                yes_no: false,
+                                                warn: false,
+                                            });
+                                        } else if let Err(e) =
+                                            tm_platform::win::shell::open_url(&link)
+                                        {
+                                            eprintln!("打开 FLiNG 页面失败: {e}");
+                                        }
+                                    }
+                                }
+                                // 2 打开修改器文件夹（C# 1195-1208：explorer /select 首个文件）
+                                2 => {
+                                    if let Some(g) = st.sel_game.clone() {
+                                        if let Some(p) = st
+                                            .rows
+                                            .iter()
+                                            .find(|r| r.game == g)
+                                            .and_then(|r| r.paths.first().cloned())
+                                        {
+                                            if let Err(e) = tm_platform::win::shell::select_in_explorer(
+                                                &p.to_string_lossy(),
+                                            ) {
+                                                eprintln!("打开文件夹失败: {e}");
+                                            }
+                                        }
+                                    }
+                                }
+                                // 3 打开游戏目录（C# 1257-1277：FindGameDir → explorer；找不到 → 信息弹窗）
+                                3 => {
+                                    if let Some(g) = st.sel_game.clone() {
+                                        let cn = st
+                                            .rows
+                                            .iter()
+                                            .find(|r| r.game == g)
+                                            .and_then(|r| r.cn.clone());
+                                        let sid = st
+                                            .steam_cache
+                                            .get(&g)
+                                            .filter(|s| !s.is_empty() && s.as_str() != "-")
+                                            .cloned();
+                                        let roots = st.snap.custom_dirs.clone();
+                                        let found = tm_platform::win::detect::find_game_dir(
+                                            &g,
+                                            cn.as_deref(),
+                                            sid.as_deref(),
+                                            &roots,
+                                        );
+                                        match found {
+                                            Some(dir) if dir.is_dir() => {
+                                                if let Err(e) = tm_platform::win::shell::open_folder(
+                                                    &dir.to_string_lossy(),
+                                                ) {
+                                                    eprintln!("打开游戏目录失败: {e}");
+                                                }
+                                            }
+                                            _ => {
+                                                st.modal = Some(ModalData {
+                                                    caption: "修改器管理器".to_string(),
+                                                    text: format!(
+                                                        "未找到「{g}」的安装目录。\n\n\
+                                                         已检查：Steam 安装记录、Epic 安装记录、\
+                                                         “安装路径”中登记目录（含其下 Epic Games 文件夹）。\n\
+                                                         如果游戏放在其他位置，请先点“安装路径”登记其所在目录。"
+                                                    ),
+                                                    yes_no: false,
+                                                    warn: false,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if y < TOOLBAR_H {
                         let lay = ToolbarLayout::compute(client_w);
                         match lay.hit(x, y, st.toolbar.date_open) {
                             Some(t) => match st.toolbar.click(t) {
@@ -891,6 +1157,7 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                     }
                 }
             }
+            } // else（非模态/非忙）
         }
         if do_refresh {
             if let Some(dir) = f5_dir.clone() {
@@ -909,6 +1176,20 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
             {
                 apply_dir_change(&f5_shared, &dir_store, &portable_in, writable, &f5_tx, PathBuf::from(p));
             }
+        }
+        if let Some((game, link, folder)) = do_download {
+            // C# DownloadLatest 3295：WaitCursor（此处 = busy 标志）+ 工作线程下载。
+            // 偏差：C# 在 UI 线程同步 curl 下载；这里走后台线程不冻结界面。
+            let tx_dl = menu_tx.clone();
+            std::thread::spawn(move || {
+                let res = match http::HttpFetcher::new() {
+                    Ok(f) => updates::download_latest(&f, &link, &folder),
+                    Err(e) => Err(format!(
+                        "下载出错：{e}\n可以右键“打开 FLiNG 修改器页面”手动下载。"
+                    )),
+                };
+                let _ = tx_dl.send(UiEvent::Download(game, res));
+            });
         }
     };
 
@@ -1552,5 +1833,14 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
         scroll: ScrollFrame { left: st.scroll_left, right: st.scroll_right },
         mouse: st.mouse,
         sb_drag: st.drag_sb.map(|(s, _)| s),
+        ctx_menu: st
+            .ctx_menu
+            .map(|(x, y)| CtxMenuFrame { items: menu_items(), x, y }),
+        modal: st.modal.as_ref().map(|m| ModalFrame {
+            caption: m.caption.clone(),
+            text: m.text.clone(),
+            yes_no: m.yes_no,
+            warn: m.warn,
+        }),
     }
 }
