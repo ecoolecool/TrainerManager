@@ -135,6 +135,8 @@ pub struct FrameSnapshot {
     pub scroll: ScrollFrame,
     /// 鼠标位置（逻辑像素客户端坐标；None = 在窗口外）。悬停高亮用。
     pub mouse: Option<(f32, f32)>,
+    /// 正在拖拽 thumb 的滚动条（0 = 左游戏列表，1 = 右文件列表；拖拽中 thumb 用 ColThumbHi）。
+    pub sb_drag: Option<u8>,
 }
 
 #[derive(Debug)]
@@ -158,8 +160,9 @@ impl std::error::Error for GfxError {}
 // ---- 布局常量（逻辑像素） ----
 // 磁贴/区域几何与命中测试共用 win/layout.rs（渲染与点击同一来源，杜绝漂移）。
 use crate::win::layout::{
-    list_cols, CARD_PAD, COVER, FILE_HEADER_H, FILE_ROW_H, FILE_THUMB, GAME_HEADER_H, GAME_ITEM_H, GAP,
-    LEFT_W, MARGIN, RIGHTBAR_H, RIGHT_X, RightBarLayout, STATUS_H, SUB_H, TITLE_H,
+    list_cols, sb_geom, SbGeom, CARD_PAD, COVER, FILE_HEADER_H, FILE_ROW_H, FILE_THUMB,
+    GAME_HEADER_H, GAME_ITEM_H, GAP, LEFT_W, MARGIN, RIGHTBAR_H, RIGHT_X, SB_W,
+    RightBarLayout, STATUS_H, SUB_H, TITLE_H,
 };
 use tm_core::view::SORT_OPTIONS;
 
@@ -434,10 +437,24 @@ impl Gfx {
             if let Some(lf) = &frame.left {
                 self.draw_left(&rt, lf, s, top, client_h);
                 self.fill_rect(&rt, LEFT_W * s, top, 1.0, status_top - top, pal.border);
+                // 自绘滚动条（C# DarkVScroll 盖在列表右缘；数据区不含标题条）
+                let y0 = TOOLBAR_H + GAME_HEADER_H;
+                let vh = client_h - STATUS_H - y0;
+                let geom = sb_geom(vh, GAME_ITEM_H, lf.items.len(), frame.scroll.left);
+                self.draw_sb(&rt, (LEFT_W - SB_W) * s, y0 * s, SB_W * s, vh * s, geom, frame.sb_drag == Some(0), s, pal);
             }
             match frame.mode {
                 ViewMode::Tiles => self.draw_tiles(&rt, &frame, s, rx, ry, rw, rh),
-                ViewMode::List => self.draw_list(&rt, &frame, s, rx, ry, rw, rh),
+                ViewMode::List => {
+                    self.draw_list(&rt, &frame, s, rx, ry, rw, rh);
+                    // 右文件列表滚动条（C# SyncScrollbars 只同步 lvFiles；图块视图无）
+                    if let Some(lf) = &frame.list {
+                        let y0 = TOOLBAR_H + RIGHTBAR_H;
+                        let vh = client_h - STATUS_H - y0;
+                        let geom = sb_geom(vh, FILE_ROW_H, lf.rows.len(), frame.scroll.right);
+                        self.draw_sb(&rt, client_w - SB_W * s, y0 * s, SB_W * s, vh * s, geom, frame.sb_drag == Some(1), s, pal);
+                    }
+                }
             }
             if let Some(text) = &frame.status {
                 self.draw_status(&rt, text, s, client_h);
@@ -918,6 +935,27 @@ impl Gfx {
         unsafe {
             rt.PopAxisAlignedClip();
         }
+    }
+
+    /// 自绘垂直滚动条（C# DarkVScroll.OnPaint：Clear(ColTrough) + FillRectangle(thumb)）。
+    /// x/y/w/h 为物理像素；geom 为逻辑像素几何（layout::sb_geom）。
+    fn draw_sb(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        geom: Option<SbGeom>,
+        dragging: bool,
+        s: f32,
+        pal: Palette,
+    ) {
+        let Some(g) = geom else { return };
+        self.fill_rect(rt, x, y, w, h, pal.scroll_trough);
+        let c = if dragging { pal.scroll_thumb_hi } else { pal.scroll_thumb };
+        // C# ThumbRect：x+2、宽 Width-4
+        self.fill_rect(rt, x + 2.0 * s, y + g.thumb_y * s, w - 4.0 * s, g.thumb_len * s, c);
     }
 
     /// C# DrawAllGamesIcon 1707：蓝→紫圆角矩形 + 4 个小方块（渐变近似为纯色底）。

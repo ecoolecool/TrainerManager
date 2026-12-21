@@ -36,9 +36,9 @@ use tm_platform::cover::decode;
 use tm_platform::theme::Palette;
 use tm_platform::win::detect::{epic_installed_names, steam_installed_appids, system_dark_mode};
 use tm_platform::win::layout::{
-    clamp_scroll, file_index_at, game_index_at, game_list_top, tile_index_at, tiles_geom,
-    RightBarLayout, RightTarget, FILE_HEADER_H, FILE_ROW_H, GAME_ITEM_H, GAP,
-    LEFT_W, MARGIN, RIGHTBAR_H, RIGHT_X, STATUS_H,
+    clamp_scroll, file_index_at, game_index_at, game_list_top, sb_drag, sb_geom, sb_jump,
+    tile_index_at, tiles_geom, RightBarLayout, RightTarget, FILE_HEADER_H, FILE_ROW_H,
+    GAME_ITEM_H, GAP, LEFT_W, MARGIN, RIGHTBAR_H, RIGHT_X, SB_W, STATUS_H,
 };
 use tm_platform::win::render::{
     FileRow, FrameSnapshot, GameItem, LeftFrame, ListFrame, RightBarFrame, ScrollFrame,
@@ -169,6 +169,8 @@ struct UiState {
     scroll_left: f32,
     /// 右侧内容区滚动量（逻辑像素）。
     scroll_right: f32,
+    /// 正在拖拽的滚动条 thumb：(0 = 左列表, 1 = 右列表, thumb 顶相对按下点的偏移)。
+    drag_sb: Option<(u8, f32)>,
     /// 排序下拉弹层展开中。
     sort_open: bool,
     /// 图块视图当前显示的游戏序列（build_frame 写，点击坐标映射用）。
@@ -505,6 +507,7 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
         sel_file: None,
         scroll_left: 0.0,
         scroll_right: 0.0,
+        drag_sb: None,
         sort_open: false,
         vis_games: Vec::new(),
         cur_flat: Vec::new(),
@@ -701,7 +704,7 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                         st.dirty = true;
                     }
                 }
-                InputEvent::Click { x, y, client_w, client_h: _ } => {
+                InputEvent::Click { x, y, client_w, client_h } => {
                     if y < TOOLBAR_H {
                         let lay = ToolbarLayout::compute(client_w);
                         match lay.hit(x, y, st.toolbar.date_open) {
@@ -724,6 +727,10 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                         if st.toolbar.click_outside() {
                             st.dirty = true;
                         }
+                        // 滚动条命中（C# DarkVScroll.OnMouseDown）：thumb 拖拽 / 槽页跳
+                        if sb_hit(&mut st, x, y, client_w, client_h) {
+                            st.dirty = true;
+                        } else {
                         let mut consumed = false;
                         // 排序弹层比工具条高出一截，sort_open 时命中区域一并放宽
                         let rb_bottom =
@@ -796,6 +803,7 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                 }
                             }
                         }
+                        } // end sb_hit else
                     }
                 }
                 InputEvent::DblClick { x, y } => {
@@ -850,10 +858,30 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                         st.dirty = true;
                     }
                 }
-                InputEvent::Move { x, y, .. } => {
+                InputEvent::Move { x, y, client_w: _, client_h } => {
+                    // thumb 拖拽（C# DarkVScroll.OnMouseMove）：绝对映射，出界夹取
+                    if let Some((side, off)) = st.drag_sb {
+                        if side == 0 {
+                            let count = st.vis_games.len() + 1;
+                            let y0 = game_list_top();
+                            let vh = client_h - STATUS_H - y0;
+                            st.scroll_left = sb_drag(st.scroll_left, off, y, vh, GAME_ITEM_H, count);
+                        } else {
+                            let count = st.list_paths.len();
+                            let y0 = TOOLBAR_H + RIGHTBAR_H;
+                            let vh = client_h - STATUS_H - y0;
+                            st.scroll_right = sb_drag(st.scroll_right, off, y, vh, FILE_ROW_H, count);
+                        }
+                    }
                     // 悬停高亮：位置变化才重绘（渲染层按坐标自算命中）
                     if st.mouse != Some((x, y)) {
                         st.mouse = Some((x, y));
+                        st.dirty = true;
+                    }
+                }
+                InputEvent::Up { .. } => {
+                    // 松开左键 → 结束 thumb 拖拽（C# DarkVScroll.OnMouseUp）
+                    if st.drag_sb.take().is_some() {
                         st.dirty = true;
                     }
                 }
@@ -1237,6 +1265,44 @@ fn open_fling_page(st: &UiState, game: &str) {
     }
 }
 
+/// 滚动条命中（C# DarkVScroll.OnMouseDown 116-127）：
+/// thumb 上按下 → 开始拖拽（记录按下点偏移）；槽上按下 → 以点击处为中心页跳。
+/// 返回 true = 已被滚动条消费（不再做列表选中）。
+fn sb_hit(st: &mut UiState, x: f32, y: f32, client_w: f32, client_h: f32) -> bool {
+    let bot = client_h - STATUS_H;
+    // 左游戏列表（含"全部游戏"行；数据区 = 标题条下 ~ 状态栏上）
+    let ltop = game_list_top();
+    if x >= LEFT_W - SB_W && x < LEFT_W && y >= ltop && y < bot {
+        let count = st.vis_games.len() + 1;
+        let vh = bot - ltop;
+        if let Some(g) = sb_geom(vh, GAME_ITEM_H, count, st.scroll_left) {
+            let ty = ltop + g.thumb_y;
+            if y >= ty && y <= ty + g.thumb_len {
+                st.drag_sb = Some((0, y - ty));
+            } else {
+                st.scroll_left = sb_jump(st.scroll_left, y - ltop, vh, GAME_ITEM_H, count);
+            }
+            return true;
+        }
+    }
+    // 右文件列表（仅列表视图；数据区 = rightbar 下 ~ 状态栏上）
+    if st.sel_game.is_some() && x >= client_w - SB_W && y >= TOOLBAR_H + RIGHTBAR_H && y < bot {
+        let count = st.list_paths.len();
+        let y0 = TOOLBAR_H + RIGHTBAR_H;
+        let vh = bot - y0;
+        if let Some(g) = sb_geom(vh, FILE_ROW_H, count, st.scroll_right) {
+            let ty = y0 + g.thumb_y;
+            if y >= ty && y <= ty + g.thumb_len {
+                st.drag_sb = Some((1, y - ty));
+            } else {
+                st.scroll_right = sb_jump(st.scroll_right, y - y0, vh, FILE_ROW_H, count);
+            }
+            return true;
+        }
+    }
+    false
+}
+
 /// 数据 → 渲染快照（C# `ApplyFilter` 3800-3870 全流程：平铺→筛选→排序→
 /// 分组计数→游戏列表排序→图块/文件列表→状态栏）。
 /// 同时把交互所需的映射（vis_games/cur_flat/list_paths、选中项夹取）写回 st。
@@ -1485,5 +1551,6 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
         status: Some(status),
         scroll: ScrollFrame { left: st.scroll_left, right: st.scroll_right },
         mouse: st.mouse,
+        sb_drag: st.drag_sb.map(|(s, _)| s),
     }
 }

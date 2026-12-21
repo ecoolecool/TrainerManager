@@ -9,7 +9,9 @@ use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE,
+};
 
 use super::render::{FrameSnapshot, Gfx};
 
@@ -19,6 +21,8 @@ use super::render::{FrameSnapshot, Gfx};
 pub enum InputEvent {
     /// 左键按下（含客户区逻辑宽高，供工具栏布局重算）。
     Click { x: f32, y: f32, client_w: f32, client_h: f32 },
+    /// 左键松开（滚动条 thumb 拖拽结束；C# DarkVScroll.OnMouseUp）。
+    Up { x: f32, y: f32 },
     /// 左键双击（C# 双击游戏 → FLiNG 页；双击文件行 → 运行）。
     DblClick { x: f32, y: f32 },
     /// 鼠标移动（逻辑像素坐标；悬停高亮，仅移动时回调）。
@@ -98,6 +102,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     client_h: (rc.bottom - rc.top) as f32 / s,
                 };
                 (st.on_input)(ev);
+                // 捕获鼠标：thumb 拖出窗口边界也能继续收到 Move/Up（C# Capture = true）
+                let _ = SetCapture(hwnd);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if ptr != 0 {
+                let _ = ReleaseCapture();
+                let x = (lp.0 as u16) as i16 as f32;
+                let y = ((lp.0 >> 16) as u16) as i16 as f32;
+                let st = &mut *(ptr as *mut WinState);
+                let s = st.gfx.scale();
+                (st.on_input)(InputEvent::Up { x: x / s, y: y / s });
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)

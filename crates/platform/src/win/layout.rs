@@ -131,6 +131,77 @@ pub fn clamp_scroll(scroll: f32, content_h: f32, view_h: f32) -> f32 {
     scroll.clamp(0.0, (content_h - view_h).max(0.0))
 }
 
+// ---- 自绘滚动条（C# DarkVScroll 63-155：宽 14、thumb 最短 30、行制滚动） ----
+
+/// 滚动条槽宽（逻辑像素）。
+pub const SB_W: f32 = 14.0;
+/// thumb 最小长度（C# ThumbLen 下限 30）。
+pub const SB_MIN_THUMB: f32 = 30.0;
+
+/// 滚动条几何（thumb 相对滚动区顶部的偏移与长度）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SbGeom {
+    pub thumb_len: f32,
+    pub thumb_y: f32,
+}
+
+/// 可见行数（C# ClientSize.Height / ItemHeight，至少 1）。
+fn sb_page(view_h: f32, item_h: f32) -> usize {
+    (view_h / item_h).floor().max(1.0) as usize
+}
+
+/// 滚动条几何：None = 内容不足一屏（C# SyncScrollbars 只在该情况隐藏）。
+/// scroll 为像素滚动量；行制换算与 C# ThumbRect 一致。
+pub fn sb_geom(view_h: f32, item_h: f32, count: usize, scroll: f32) -> Option<SbGeom> {
+    if count == 0 || item_h <= 0.0 || view_h <= 0.0 {
+        return None;
+    }
+    let page = sb_page(view_h, item_h);
+    if count <= page {
+        return None;
+    }
+    // C# ThumbLen = Height * Page / Count，夹取 [30, Height]
+    let thumb_len =
+        (view_h * page as f32 / count as f32).clamp(SB_MIN_THUMB, view_h);
+    let range = count as f32 - page as f32; // 可滚行数
+    let top = (scroll / item_h).clamp(0.0, range);
+    let track = view_h - thumb_len;
+    let thumb_y = if range <= 0.0 || track <= 0.0 {
+        0.0
+    } else {
+        top / range * track
+    };
+    Some(SbGeom { thumb_len, thumb_y })
+}
+
+/// 槽点击跳转（C# OnMouseDown：center = Y/Height*Count，Request(center - Page/2)）。
+/// y_off = 点击点相对滚动区顶部的偏移；返回新滚动量（像素）。
+pub fn sb_jump(scroll: f32, y_off: f32, view_h: f32, item_h: f32, count: usize) -> f32 {
+    if view_h <= 0.0 || item_h <= 0.0 || count == 0 {
+        return scroll.clamp(0.0, 0.0);
+    }
+    let page = sb_page(view_h, item_h);
+    let center = y_off / view_h * count as f32; // 点击处 ≈ 第几行
+    let target = (center - page as f32 / 2.0) * item_h;
+    let range = ((count as f32 - page as f32) * item_h).max(0.0);
+    target.clamp(0.0, range)
+}
+
+/// thumb 拖拽映射（C# OnMouseMove：y 夹取 [0, track] 后按比例换算行）。
+/// drag_off = 按下点相对 thumb 顶部的偏移；返回新滚动量（像素）。
+pub fn sb_drag(scroll: f32, y_off: f32, y: f32, view_h: f32, item_h: f32, count: usize) -> f32 {
+    let Some(g) = sb_geom(view_h, item_h, count, scroll) else {
+        return scroll;
+    };
+    let track = view_h - g.thumb_len;
+    if track <= 0.0 {
+        return scroll;
+    }
+    let range = (count as f32 - sb_page(view_h, item_h) as f32) * item_h;
+    let y = (y - y_off).clamp(0.0, track);
+    y / track * range
+}
+
 // ---- 右侧工具栏（C# rightTop 741-772） ----
 
 /// 右侧工具栏命中目标。
@@ -257,6 +328,67 @@ mod tests {
         assert_eq!(clamp_scroll(100.0, 500.0, 200.0), 100.0);
         assert_eq!(clamp_scroll(999.0, 500.0, 200.0), 300.0);
         assert_eq!(clamp_scroll(999.0, 100.0, 200.0), 0.0, "内容比可视矮");
+    }
+
+    #[test]
+    fn sb_geom_hidden_when_fits() {
+        // 10 行 × 58 = 580 ≤ 一屏 600 → 不画
+        assert!(sb_geom(600.0, 58.0, 10, 0.0).is_none());
+        // 行数不足一屏（page=10，count=10）
+        assert!(sb_geom(600.0, 58.0, 10, 0.0).is_none());
+        // 20 行 × 58 = 1160 > 600 → 画
+        assert!(sb_geom(600.0, 58.0, 20, 0.0).is_some());
+        assert!(sb_geom(0.0, 58.0, 20, 0.0).is_none());
+        assert!(sb_geom(600.0, 58.0, 0, 0.0).is_none());
+    }
+
+    #[test]
+    fn sb_geom_thumb_mapping() {
+        // view=600, item=58 → page=10；count=20 → thumb = 600*10/20 = 300
+        let g = sb_geom(600.0, 58.0, 20, 0.0).unwrap();
+        assert!((g.thumb_len - 300.0).abs() < 0.01);
+        assert_eq!(g.thumb_y, 0.0, "顶部");
+        // 滚到底（10 行 × 58 = 580px）→ thumb 贴底
+        let g = sb_geom(600.0, 58.0, 20, 580.0).unwrap();
+        assert!((g.thumb_y - 300.0).abs() < 0.01, "track = 600-300");
+        // 半程：top=5 行 / range=10 → 150
+        let g = sb_geom(600.0, 58.0, 20, 5.0 * 58.0).unwrap();
+        assert!((g.thumb_y - 150.0).abs() < 0.01);
+        // 超滚夹取
+        let g = sb_geom(600.0, 58.0, 20, 9999.0).unwrap();
+        assert!((g.thumb_y - 300.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn sb_geom_thumb_min_30() {
+        // view=300, item=58 → page=5；count=200 → 300*5/200 = 7.5 → 夹到 30
+        let g = sb_geom(300.0, 58.0, 200, 0.0).unwrap();
+        assert_eq!(g.thumb_len, SB_MIN_THUMB);
+    }
+
+    #[test]
+    fn sb_jump_centers_clicked_row() {
+        // view=600（page=10），count=20：点正中 → center=10 行 → 顶行 = 10-5 = 5 → 290px
+        let s = sb_jump(0.0, 300.0, 600.0, 58.0, 20);
+        assert!((s - 290.0).abs() < 0.01);
+        // 点顶部 → 顶行 0（不越负界）
+        assert_eq!(sb_jump(500.0, 0.0, 600.0, 58.0, 20), 0.0);
+        // 点底部 → 顶行 = 15 → 870px（range 上限 (20-10)*58）
+        let s = sb_jump(0.0, 600.0, 600.0, 58.0, 20);
+        assert!((s - 580.0).abs() < 0.01, "夹到 range 上限");
+    }
+
+    #[test]
+    fn sb_drag_maps_thumb_position() {
+        // view=600, count=20 → thumb=300, track=300；thumb 顶在 150 处按下中央（off=150）
+        // 拖到 y=300 → thumb 顶 150 → 半程 → 0.5 × range(580) = 290px
+        let s = sb_drag(0.0, 150.0, 300.0, 600.0, 58.0, 20);
+        assert!((s - 290.0).abs() < 0.01);
+        // 往上拖出界 → 夹 0；往下拖出界 → 夹 range
+        assert_eq!(sb_drag(290.0, 150.0, 100.0, 600.0, 58.0, 20), 0.0);
+        assert!((sb_drag(0.0, 0.0, 9999.0, 600.0, 58.0, 20) - 580.0).abs() < 0.01);
+        // 内容不足一屏：原样返回
+        assert_eq!(sb_drag(12.0, 0.0, 99.0, 600.0, 58.0, 5), 12.0);
     }
 
     #[test]
