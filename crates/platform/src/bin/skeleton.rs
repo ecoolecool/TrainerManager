@@ -29,6 +29,7 @@ fn demo_frame(mode: ViewMode) -> FrameSnapshot {
         mouse: None,
         sb_drag: None,
         ctx_menu: None,
+        fling: None,
         modal: None,
         input: None,
         progress: None,

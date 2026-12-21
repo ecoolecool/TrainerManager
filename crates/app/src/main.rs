@@ -25,8 +25,8 @@ use tm_core::portable::resolve_dir;
 use tm_core::detect::{detect, parse_game_paths};
 use tm_core::game_names::{builtin_cn_map, lookup_cn};
 use tm_core::marks::{is_fresh, parse_marks};
-use tm_core::model::{BadgeKind, FlingInfo, Platform, ScanSnapshot};
-use tm_core::naming::{format_size, sanitize_file_name};
+use tm_core::model::{BadgeKind, FlingFile, FlingInfo, Platform, ScanSnapshot};
+use tm_core::naming::{clean_game_name, fling_normalize, format_size, sanitize_file_name, sanitize_download_name};
 use tm_core::portable::Portable;
 use tm_core::view::{
     game_order_cmp, is_latest_of_game, sort_mode_from_idx, GameOrderInfo, SortMode,
@@ -36,14 +36,15 @@ use tm_platform::cover::decode;
 use tm_platform::theme::Palette;
 use tm_platform::win::detect::{epic_installed_names, steam_installed_appids, system_dark_mode};
 use tm_platform::win::layout::{
-    clamp_scroll, file_index_at, game_index_at, game_list_top, input_layout, menu_layout,
-    modal_layout, progress_layout, sb_drag, sb_geom, sb_jump, tile_index_at, tiles_geom,
-    RightBarLayout, RightTarget, FILE_HEADER_H, FILE_ROW_H, GAME_ITEM_H, GAP, LEFT_W, MARGIN,
-    RIGHTBAR_H, RIGHT_X, SB_W, STATUS_H,
+    clamp_scroll, file_index_at, fling_layout, fling_row_at, game_index_at, game_list_top,
+    input_layout, menu_layout, modal_layout, progress_layout, sb_drag, sb_geom, sb_jump,
+    tile_index_at, tiles_geom, RightBarLayout, RightTarget, FILE_HEADER_H, FILE_ROW_H,
+    FLING_ROW_H, GAME_ITEM_H, GAP, LEFT_W, MARGIN, RIGHTBAR_H, RIGHT_X, SB_W, STATUS_H,
 };
 use tm_platform::win::render::{
-    CtxMenuFrame, FileRow, FrameSnapshot, GameItem, InputFrame, LeftFrame, ListFrame, ModalFrame,
-    ProgressFrame, RightBarFrame, ScrollFrame, TileItem, ToolbarFrame, ViewMode,
+    CtxMenuFrame, FileRow, FlingFileRow, FlingFrame, FrameSnapshot, GameItem, InputFrame,
+    LeftFrame, ListFrame, ModalFrame, ProgressFrame, RightBarFrame, ScrollFrame, TileItem,
+    ToolbarFrame, ViewMode,
 };
 use tm_platform::win::toolbar::{date_idx, ToolbarAction, ToolbarLayout, ToolbarState, TOOLBAR_H};
 use tm_platform::win::window::{run_live, InputEvent};
@@ -194,10 +195,14 @@ struct UiState {
     input: Option<InputData>,
     /// 进度对话框（C# ProgressForm 4643；窗口内 overlay）。
     progress: Option<ProgressData>,
-    /// 插入符闪烁开关（poll 定时翻转；仅 input 显示时驱动）。
+    /// 插入符闪烁开关（poll 定时翻转；input / FLiNG 搜索框聚焦时驱动）。
     caret_on: bool,
     /// 下载进行中（C# WaitCursor 等价：期间忽略全部输入，偏差记入提交信息）。
     busy: bool,
+    /// FLiNG 信息对话框（C# ShowFlingInfo；窗口内 overlay）。
+    fling_dlg: Option<FlingData>,
+    /// FLiNG 加载世代号（每次发起加载递增，过期结果丢弃）。
+    fling_gen: u64,
 }
 
 /// DarkMsg 模态框数据（C# DarkMsgForm 4460；窗口内 overlay 实现）。
@@ -209,6 +214,64 @@ struct ModalData {
     yes_no: bool,
     /// true = 警告（橙三角）；false = 信息（蓝圆）。
     warn: bool,
+    /// 流程型模态的后续动作（None = 普通提示，关闭即完）。
+    tag: Option<ModalTag>,
+}
+
+/// 带后续动作的模态标记（模态关闭/点"是"后由 on_input 续流程）。
+#[derive(Clone)]
+enum ModalTag {
+    /// 新游戏下载确认（C# 3595 YesNo）：点"是"→ 建目录 + 进度框 + 后台下载。
+    DlConfirm(PendingDl),
+    /// 下载成功提示（C# 3648）：关闭后 need_cover 时续弹"检索封面"确认。
+    DlDone { gname: String, need_cover: bool },
+    /// 检索封面确认（C# 3663 YesNo）：点"是"→ 进度框 + 后台检索封面。
+    CoverConfirm(String),
+}
+
+/// 待执行的 FLiNG 信息对话框下载（C# download 3554-3680 解析出的全部参数）。
+#[derive(Clone)]
+struct PendingDl {
+    /// 附件标题（C# ffTitle，进度框与弹窗文案用）。
+    title: String,
+    /// 附件下载地址。
+    url: String,
+    /// 目标游戏名（新游戏时为推断名）。
+    gname: String,
+    /// 落盘目录（新游戏 = 修改器根目录/游戏名）。
+    folder: PathBuf,
+    /// 是否新建目录的游戏（成功后 New/Upd 角标与封面检索分支不同）。
+    is_new: bool,
+    /// referer（C# finalLink 首个链接）。
+    referer: String,
+    /// sanitize 后的文件名（进度框"正在下载：{safeName}"）。
+    safe_name: String,
+}
+
+/// FLiNG 信息对话框状态（C# ShowFlingInfo 3456；窗口内 overlay 实现）。
+struct FlingData {
+    /// 打开时的游戏名（None = "添加新游戏"入口）。
+    game: Option<String>,
+    /// 搜索框内容。
+    q: String,
+    /// 插入符（字符下标）。
+    caret: usize,
+    /// 搜索框聚焦。
+    q_focus: bool,
+    /// lblTitle 状态行。
+    title: String,
+    /// 附件文件列表。
+    files: Vec<FlingFile>,
+    /// 选中行。
+    sel: Option<usize>,
+    /// 列表滚动量（逻辑像素）。
+    scroll: f32,
+    /// 当前帖子页链接（"打开官方页面"与下载 referer 用，C# finalLink）。
+    final_link: String,
+    /// 加载中（后台线程取回中；结果经 FlingLoaded 事件回主线程）。
+    loading: bool,
+    /// 加载世代号（丢弃过期结果；每次发起加载递增）。
+    gen: u64,
 }
 
 /// 输入对话框数据（C# FetchCoverManual；窗口内 overlay 实现，文本编辑态）。
@@ -237,20 +300,20 @@ struct ProgressData {
     total: usize,
 }
 
-/// 右键菜单项（C# AttachGameMenu 1183 顺序；"添加新游戏/查看 FLiNG 信息"整窗
-/// 延到 v0.6.0，届时按 C# 完整顺序补齐）。(文字, 是否分隔条)。
+/// 右键菜单项（C# AttachGameMenu 1183-1272 完整顺序：9 项 + 1 分隔条）。
+/// (文字, 是否分隔条)。下标即 C# 菜单语义编号（分隔条不可命中）。
 fn menu_items() -> Vec<(String, bool)> {
-    [
-        "获取 / 更新封面",
-        "手动输入名称获取封面...",
-        "下载最新版修改器",
-        "打开 FLiNG 修改器页面",
-        "打开修改器文件夹",
-        "打开游戏目录",
+    vec![
+        ("添加新游戏（搜索 FLiNG）...".to_string(), false),
+        (String::new(), true),
+        ("获取 / 更新封面".to_string(), false),
+        ("手动输入名称获取封面...".to_string(), false),
+        ("下载最新版修改器".to_string(), false),
+        ("查看 FLiNG 修改器信息...".to_string(), false),
+        ("打开 FLiNG 修改器页面".to_string(), false),
+        ("打开修改器文件夹".to_string(), false),
+        ("打开游戏目录".to_string(), false),
     ]
-    .iter()
-    .map(|s| (s.to_string(), false))
-    .collect()
 }
 
 /// C# 3269/1252 共用文案（FLiNG 缓存无链接）。
@@ -267,6 +330,12 @@ enum UiEvent {
     CoverBatch(Vec<(String, String)>),
     /// 菜单"手动输入名称获取封面"完成（游戏名 + 搜索词 + 是否成功）。
     ManualCover(String, String, bool),
+    /// FLiNG 信息对话框：页面加载完成（世代号 + 结果；过期世代丢弃）。
+    FlingLoaded(u64, updates::FlingPageResult),
+    /// FLiNG 信息对话框：选定文件下载完成（参数 + 结果）。
+    FlingDl(PendingDl, Result<updates::DownloadedFile, String>),
+    /// FLiNG 信息对话框：下载成功后置的封面检索完成（游戏名 + 是否成功）。
+    FlingCover(String, bool),
 }
 
 fn main() {
@@ -596,6 +665,8 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
         progress: None,
         caret_on: false,
         busy: false,
+        fling_dlg: None,
+        fling_gen: 0,
     }));
     let initial = {
         let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -774,6 +845,7 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                 ),
                                 yes_no: false,
                                 warn: false,
+                                tag: None,
                             });
                         }
                         Err(e) => {
@@ -782,6 +854,7 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                 text: e,
                                 yes_no: false,
                                 warn: true,
+                                tag: None,
                             });
                         }
                     }
@@ -832,6 +905,160 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                             text: format!("没有找到“{kw}”的封面。\n可以换个名称（英文或中文）再试一次。"),
                             yes_no: false,
                             warn: true,
+                            tag: None,
+                        });
+                    }
+                    changed = true;
+                }
+                UiEvent::FlingLoaded(gen, res) => {
+                    // C# load() BeginInvoke 段 3714-3752：写缓存 + 拼状态行 + 填列表。
+                    // 世代不符 / 弹窗已关 / 已发起新加载 → 丢弃。
+                    let stale = match &mut st.fling_dlg {
+                        None => true,
+                        Some(d) => d.gen != gen || !d.loading,
+                    };
+                    if !stale {
+                        // 先算标题与缓存（借用 st.fling），最后统一写回 fling_dlg
+                        let title = if !res.link.is_empty() {
+                            // C# 3716-3725：命中帖子 → 以原始查询词为键写 flingInfo + 落盘
+                            if let Some(mut info) = res.info.clone() {
+                                if let Some(old) = st.fling.get(&res.q) {
+                                    info.seen = info.seen || old.seen;
+                                }
+                                st.fling.insert(res.q.clone(), info);
+                                if let Some(dir) = &poll_dir {
+                                    if writable {
+                                        let _ = std::fs::write(
+                                            dir.join("_fling_updates.txt"),
+                                            updates::render_fling_cache(&st.fling),
+                                        );
+                                    }
+                                }
+                            }
+                            match &res.info {
+                                Some(fi) => {
+                                    let m = fi
+                                        .modified
+                                        .map(|m| m.format("%Y-%m-%d").to_string())
+                                        .unwrap_or("未知".to_string());
+                                    format!("{} · FLiNG 页面更新：{}", res.q, m)
+                                }
+                                None => {
+                                    "FLiNG 页面（链接模式）· 已加载文件列表".to_string()
+                                }
+                            }
+                        } else {
+                            format!(
+                                "没有在 FLiNG 上找到与“{}”匹配的页面，可点“打开官方页面”用搜索页查找。",
+                                res.q
+                            )
+                        };
+                        let d = st.fling_dlg.as_mut().unwrap();
+                        // C# 3745：没解析到下载文件时状态行追加提示
+                        let mut title = title;
+                        if res.files.is_empty() && !title.is_empty() {
+                            title.push_str(" · 页面上没有解析到下载文件");
+                        }
+                        d.loading = false;
+                        d.title = title;
+                        d.final_link = res.link;
+                        d.files = res.files;
+                        d.sel = None;
+                        d.scroll = 0.0;
+                    }
+                    changed = true;
+                }
+                UiEvent::FlingDl(pend, res) => {
+                    // C# download 3620-3672：成功 → 角标 + 缓存 + Scan + "已下载"弹窗；
+                    // 新游戏且无封面 → 续弹"检索封面"确认。失败 → 警告弹窗。
+                    st.busy = false;
+                    st.progress = None;
+                    match res {
+                        Err(e) => {
+                            st.modal = Some(ModalData {
+                                caption: "下载修改器".to_string(),
+                                text: format!("下载失败：{e}"),
+                                yes_no: false,
+                                warn: true,
+                                tag: None,
+                            });
+                        }
+                        Ok(d) => {
+                            // C# 3627-3630：新游戏按目录反查列表实际游戏名
+                            let mut mark_key = pend.gname.clone();
+                            if pend.is_new {
+                                for r in &st.rows {
+                                    if r.folder.to_string_lossy().eq_ignore_ascii_case(&pend.folder.to_string_lossy()) {
+                                        mark_key = r.game.clone();
+                                        break;
+                                    }
+                                }
+                            }
+                            let kind = if pend.is_new { BadgeKind::New } else { BadgeKind::Upd };
+                            st.marks
+                                .insert(mark_key.clone(), (kind, Local::now().date_naive()));
+                            if !pend.is_new {
+                                if let Some(fi) = st.fling.get_mut(&pend.gname) {
+                                    fi.has_update = false;
+                                }
+                            }
+                            if let Some(dir) = &poll_dir {
+                                if writable {
+                                    let _ = std::fs::write(
+                                        dir.join("_fling_updates.txt"),
+                                        updates::render_fling_cache(&st.fling),
+                                    );
+                                    let _ = std::fs::write(
+                                        dir.join("_recent_marks.txt"),
+                                        tm_core::marks::render_marks(&st.marks),
+                                    );
+                                }
+                                rescan_dir = Some(dir.clone());
+                            }
+                            // C# 3659：新游戏且本地还没有封面文件 → 询问是否检索封面
+                            let need_cover = pend.is_new
+                                && poll_dir.as_ref().is_some_and(|dir| {
+                                    !covers::cover_path(&covers::covers_dir(dir), &pend.gname).exists()
+                                });
+                            st.modal = Some(ModalData {
+                                caption: "下载修改器".to_string(),
+                                text: format!(
+                                    "已下载：{}\n位置：{}",
+                                    d.file_name,
+                                    d.folder.to_string_lossy()
+                                ),
+                                yes_no: false,
+                                warn: false,
+                                tag: Some(ModalTag::DlDone { gname: pend.gname.clone(), need_cover }),
+                            });
+                        }
+                    }
+                    changed = true;
+                }
+                UiEvent::FlingCover(g, ok) => {
+                    // C# 3668-3679：成功 → coverCache.Clear + ApplyFilter（重扫等价）+
+                    // 提示；失败 → 警告。
+                    st.busy = false;
+                    st.progress = None;
+                    if ok {
+                        if let Some(dir) = &poll_dir {
+                            rescan_dir = Some(dir.clone());
+                        }
+                        st.modal = Some(ModalData {
+                            caption: "检索封面".to_string(),
+                            text: format!("已获取“{g}”的封面与平台信息。"),
+                            yes_no: false,
+                            warn: false,
+                            tag: None,
+                        });
+                    } else {
+                        st.modal = Some(ModalData {
+                            caption: "检索封面".to_string(),
+                            text: "检索封面失败，可能是网络不通。可稍后右键该游戏选“获取/更新封面”重试。"
+                                .to_string(),
+                            yes_no: false,
+                            warn: true,
+                            tag: None,
                         });
                     }
                     changed = true;
@@ -849,8 +1076,10 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
             st.toolbar.toggle_caret();
             changed = true;
         }
-        // 输入对话框打开时同样驱动插入符闪烁
-        if st.input.is_some() {
+        // 输入对话框 / FLiNG 搜索框聚焦时驱动插入符闪烁
+        let caret_needed =
+            st.input.is_some() || st.fling_dlg.as_ref().is_some_and(|d| d.q_focus);
+        if caret_needed {
             st.caret_on = !st.caret_on;
             changed = true;
         }
@@ -875,6 +1104,10 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
         let mut do_download: Option<(String, String, PathBuf)> = None;
         let mut do_fetch_cover: Option<(String, Option<String>)> = None;
         let mut do_manual_cover: Option<(String, String)> = None;
+        // FLiNG 信息对话框流程（解锁后 spawn 工作线程）
+        let mut do_fling_load: Option<(u64, String)> = None;
+        let mut do_fling_dl_start: Option<PendingDl> = None;
+        let mut do_fling_cover: Option<String> = None;
         {
             let mut st = f5_shared.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = st.modal.clone() {
@@ -883,15 +1116,35 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                 match ev {
                     InputEvent::Click { x, y, client_w, client_h } => {
                         let lay = modal_layout(&m.text, m.yes_no, client_w, client_h);
-                        let hit = lay.close.contains(x, y)
-                            || lay.btns.iter().any(|b| b.contains(x, y));
-                        if hit {
+                        // 区分按了哪个按钮（流程型模态点"是"才续动作；btns[0]=是/确定）
+                        let mut pressed = None;
+                        for (bi, b) in lay.btns.iter().enumerate() {
+                            if b.contains(x, y) {
+                                pressed = Some(bi);
+                            }
+                        }
+                        if lay.close.contains(x, y) || pressed.is_some() {
+                            let tag = m.tag.clone();
                             st.modal = None;
+                            match (&tag, pressed) {
+                                (Some(ModalTag::DlConfirm(p)), Some(0)) => {
+                                    do_fling_dl_start = Some(p.clone());
+                                }
+                                (Some(ModalTag::DlDone { gname, need_cover: true }), _) => {
+                                    // C# 3659-3666：下载成功弹窗关闭后续弹"检索封面"确认
+                                    st.modal = Some(cover_confirm_modal(gname));
+                                }
+                                (Some(ModalTag::CoverConfirm(g)), Some(0)) => {
+                                    do_fling_cover = Some(g.clone());
+                                }
+                                _ => {}
+                            }
                             st.dirty = true;
                         }
                     }
                     InputEvent::Key(vk) if vk == 0x1B || vk == 0x0D => {
                         // Esc = CancelButton、Enter = AcceptButton（C# 4494-4503）
+                        // 偏差：Enter 不区分主/次按钮，一律只关框不续流程。
                         st.modal = None;
                         st.dirty = true;
                     }
@@ -1069,6 +1322,139 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                 }
             } else if st.busy {
                 // C# WaitCursor：下载进行中忽略全部输入（偏差记入提交信息）
+            } else if st.fling_dlg.is_some() {
+                // FLiNG 信息对话框（C# ShowFlingInfo 是独立模态窗，这里为窗口内 overlay）。
+                // 偏差（记提交信息）：Esc 可关弹窗（C# 无 CancelButton）；
+                // 点搜索框插入符移到末尾而非点击处；Enter 在聚焦时=搜索、未聚焦时=下载选中行。
+                match ev {
+                    InputEvent::Click { x, y, client_w, client_h } => {
+                        let lay = fling_layout(client_w, client_h);
+                        if lay.close.contains(x, y) {
+                            st.fling_dlg = None;
+                            st.dirty = true;
+                        } else if lay.qbox.contains(x, y) {
+                            if let Some(d) = st.fling_dlg.as_mut() {
+                                d.q_focus = true;
+                                d.caret = d.q.chars().count();
+                            }
+                            st.dirty = true;
+                        } else if lay.btn_q.contains(x, y) {
+                            do_fling_load = fling_start_load(&mut st);
+                            st.dirty = true;
+                        } else if lay.btn_open.contains(x, y) {
+                            // C# 3755-3765：finalLink 空 → 搜索页；q 空 → FLiNG 首页
+                            let link = st.fling_dlg.as_ref().map(|d| {
+                                if !d.final_link.is_empty() {
+                                    d.final_link.clone()
+                                } else if !d.q.trim().is_empty() {
+                                    format!(
+                                        "https://flingtrainer.com/?s={}",
+                                        updates::percent_encode(d.q.trim())
+                                    )
+                                } else {
+                                    "https://flingtrainer.com".to_string()
+                                }
+                            });
+                            if let Some(l) = link {
+                                if let Err(e) = tm_platform::win::shell::open_url(&l) {
+                                    eprintln!("打开 FLiNG 页面失败: {e}");
+                                }
+                            }
+                        } else {
+                            // C# 3766-3772：lvT 单击（Click 事件）即下载选中行
+                            let row = st
+                                .fling_dlg
+                                .as_ref()
+                                .and_then(|d| fling_row_at(&lay, y, d.scroll, d.files.len()));
+                            if let Some(i) = row {
+                                st.fling_dlg.as_mut().unwrap().sel = Some(i);
+                                st.fling_dlg.as_mut().unwrap().q_focus = false;
+                                do_fling_dl_start = fling_resolve_row(&mut st, f5_dir.as_deref(), i);
+                                st.dirty = true;
+                            }
+                        }
+                    }
+                    InputEvent::Key(vk) => {
+                        let q_focus =
+                            st.fling_dlg.as_ref().is_some_and(|d| d.q_focus);
+                        match vk {
+                            0x1B => {
+                                // 偏差：C# 无 CancelButton；这里 Esc 关弹窗
+                                st.fling_dlg = None;
+                                st.dirty = true;
+                            }
+                            0x0D => {
+                                // C# 3773-3778：txtQ Enter = 搜索；lvT Enter = 下载选中行
+                                if q_focus {
+                                    do_fling_load = fling_start_load(&mut st);
+                                } else if let Some(i) =
+                                    st.fling_dlg.as_ref().and_then(|d| d.sel)
+                                {
+                                    do_fling_dl_start =
+                                        fling_resolve_row(&mut st, f5_dir.as_deref(), i);
+                                }
+                                st.dirty = true;
+                            }
+                            0x08 | 0x2E | 0x25 | 0x27 | 0x24 | 0x23 if q_focus => {
+                                // 编辑键与 input 对话框同规则
+                                if let Some(d) = st.fling_dlg.as_mut() {
+                                    let len = d.q.chars().count();
+                                    match vk {
+                                        0x08 => {
+                                            if d.caret > 0 {
+                                                let mut cs: Vec<char> = d.q.chars().collect();
+                                                cs.remove(d.caret - 1);
+                                                d.q = cs.into_iter().collect();
+                                                d.caret -= 1;
+                                            }
+                                        }
+                                        0x2E => {
+                                            let mut cs: Vec<char> = d.q.chars().collect();
+                                            if d.caret < cs.len() {
+                                                cs.remove(d.caret);
+                                                d.q = cs.into_iter().collect();
+                                            }
+                                        }
+                                        0x25 => d.caret = d.caret.saturating_sub(1),
+                                        0x27 => d.caret = (d.caret + 1).min(len),
+                                        0x24 => d.caret = 0,
+                                        _ => d.caret = len, // 0x23 End
+                                    }
+                                }
+                                st.dirty = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    InputEvent::Char(c) => {
+                        if st.fling_dlg.as_ref().is_some_and(|d| d.q_focus) {
+                            if let Some(d) = st.fling_dlg.as_mut() {
+                                let mut cs: Vec<char> = d.q.chars().collect();
+                                cs.insert(d.caret.min(cs.len()), c);
+                                d.q = cs.into_iter().collect();
+                                d.caret += 1;
+                            }
+                            st.dirty = true;
+                        }
+                    }
+                    InputEvent::Scroll { x, y, dy, client_w, client_h } => {
+                        let lay = fling_layout(client_w, client_h);
+                        if lay.list_body.contains(x, y) {
+                            if let Some(d) = st.fling_dlg.as_mut() {
+                                let content_h = d.files.len() as f32 * FLING_ROW_H;
+                                d.scroll = clamp_scroll(d.scroll + dy, content_h, lay.list_body.h);
+                            }
+                            st.dirty = true;
+                        }
+                    }
+                    InputEvent::Move { x, y, .. } => {
+                        if st.mouse != Some((x, y)) {
+                            st.mouse = Some((x, y));
+                            st.dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
             } else {
             match ev {
                 InputEvent::Key(vk) => {
@@ -1114,8 +1500,13 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                         let lay = menu_layout(&menu_items(), client_w, client_h, mx, my);
                         if let Some(i) = lay.hit(x, y) {
                             match i {
-                                // 0 获取 / 更新封面（C# miCover 1189 → FetchCovers([g], true)）
+                                // 0 添加新游戏（C# 1185-1188 → ShowFlingInfo(null)：
+                                // 空 q 不自动加载，仅打开对话框显示提示文案）
                                 0 => {
+                                    do_fling_load = fling_open(&mut st, None);
+                                }
+                                // 2 获取 / 更新封面（C# miCover 1189 → FetchCovers([g], true)）
+                                2 => {
                                     if let Some(g) = st.sel_game.clone() {
                                         let cn = st
                                             .rows
@@ -1135,8 +1526,8 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                         // C# rootPath 恒存在；Rust 未设置目录时不动作（偏差记提交信息）
                                     }
                                 }
-                                // 1 手动输入名称获取封面...（C# miCoverManual → FetchCoverManual 2055）
-                                1 => {
+                                // 3 手动输入名称获取封面...（C# miCoverManual → FetchCoverManual 2055）
+                                3 => {
                                     if let Some(g) = st.sel_game.clone() {
                                         let cn = st
                                             .rows
@@ -1159,8 +1550,8 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                         st.dirty = true;
                                     }
                                 }
-                                // 2 下载最新版修改器（C# DownloadLatest 3264）
-                                2 => {
+                                // 4 下载最新版修改器（C# DownloadLatest 3264）
+                                4 => {
                                     if let Some(g) = st.sel_game.clone() {
                                         let link = st
                                             .fling
@@ -1173,6 +1564,7 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                                 text: NO_UPDATE_MSG.to_string(),
                                                 yes_no: false,
                                                 warn: false,
+                                                tag: None,
                                             });
                                         } else {
                                             let folder = st
@@ -1191,14 +1583,24 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                                         text: "找不到游戏文件夹。".to_string(),
                                                         yes_no: false,
                                                         warn: true,
+                                                        tag: None,
                                                     });
                                                 }
                                             }
                                         }
                                     }
                                 }
-                                // 3 打开 FLiNG 修改器页面（C# 1240-1254：无缓存链接 → 信息弹窗）
-                                3 => {
+                                // 5 查看 FLiNG 修改器信息...（C# miFlingInfo 1229-1238 →
+                                // ShowFlingInfo(g)：预填游戏名并立即加载；"全部游戏"不弹）
+                                5 => {
+                                    if let Some(g) = st.sel_game.clone() {
+                                        if !g.starts_with("全部游戏") {
+                                            do_fling_load = fling_open(&mut st, Some(g));
+                                        }
+                                    }
+                                }
+                                // 6 打开 FLiNG 修改器页面（C# 1240-1254：无缓存链接 → 信息弹窗）
+                                6 => {
                                     if let Some(g) = st.sel_game.clone() {
                                         let link = st
                                             .fling
@@ -1211,6 +1613,7 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                                 text: NO_UPDATE_MSG.to_string(),
                                                 yes_no: false,
                                                 warn: false,
+                                                tag: None,
                                             });
                                         } else if let Err(e) =
                                             tm_platform::win::shell::open_url(&link)
@@ -1219,8 +1622,8 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                         }
                                     }
                                 }
-                                // 4 打开修改器文件夹（C# 1195-1208：explorer /select 首个文件）
-                                4 => {
+                                // 7 打开修改器文件夹（C# 1195-1208：explorer /select 首个文件）
+                                7 => {
                                     if let Some(g) = st.sel_game.clone() {
                                         if let Some(p) = st
                                             .rows
@@ -1236,8 +1639,8 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                         }
                                     }
                                 }
-                                // 5 打开游戏目录（C# 1257-1277：FindGameDir → explorer；找不到 → 信息弹窗）
-                                5 => {
+                                // 8 打开游戏目录（C# 1257-1277：FindGameDir → explorer；找不到 → 信息弹窗）
+                                8 => {
                                     if let Some(g) = st.sel_game.clone() {
                                         let cn = st
                                             .rows
@@ -1275,6 +1678,7 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                                     ),
                                                     yes_no: false,
                                                     warn: false,
+                                                    tag: None,
                                                 });
                                             }
                                         }
@@ -1544,6 +1948,100 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                 let _ = tx_m.send(UiEvent::ManualCover(game, kw, ok));
             });
         }
+        if let Some((gen, q)) = do_fling_load {
+            // C# ShowFlingInfo load()：后台线程抓页面，结果经 FlingLoaded 回主线程。
+            let tx_l = menu_tx.clone();
+            std::thread::spawn(move || {
+                let res = match http::HttpFetcher::new() {
+                    Ok(f) => updates::load_fling_page(&f, &q),
+                    Err(e) => {
+                        eprintln!("FLiNG 加载失败: {e}");
+                        updates::FlingPageResult { q, info: None, link: String::new(), files: Vec::new() }
+                    }
+                };
+                let _ = tx_l.send(UiEvent::FlingLoaded(gen, res));
+            });
+        }
+        if let Some(pend) = do_fling_dl_start {
+            // C# download 3585-3620：新游戏先建目录（失败 → 警告并中止），
+            // 然后 ProgressForm + 工作线程下载。
+            let mut ok = true;
+            if pend.is_new {
+                match f5_dir.clone() {
+                    Some(root) => {
+                        let dir = root.join(&pend.gname);
+                        if let Err(e) = std::fs::create_dir_all(&dir) {
+                            let mut st = f5_shared.lock().unwrap_or_else(|e| e.into_inner());
+                            st.modal = Some(ModalData {
+                                caption: "下载修改器".to_string(),
+                                text: format!("新建目录失败：{e}"),
+                                yes_no: false,
+                                warn: true,
+                                tag: None,
+                            });
+                            st.dirty = true;
+                            ok = false;
+                        }
+                    }
+                    None => {
+                        let mut st = f5_shared.lock().unwrap_or_else(|e| e.into_inner());
+                        st.modal = Some(ModalData {
+                            caption: "下载修改器".to_string(),
+                            text: "修改器目录未设置。".to_string(),
+                            yes_no: false,
+                            warn: true,
+                            tag: None,
+                        });
+                        st.dirty = true;
+                        ok = false;
+                    }
+                }
+            }
+            if ok {
+                {
+                    let mut st = f5_shared.lock().unwrap_or_else(|e| e.into_inner());
+                    st.busy = true;
+                    st.progress = Some(ProgressData {
+                        title: format!("正在下载：{}", pend.safe_name),
+                        text: String::new(),
+                        done: 0,
+                        total: 1,
+                    });
+                    st.dirty = true;
+                }
+                let tx_d = menu_tx.clone();
+                std::thread::spawn(move || {
+                    let referer = if pend.referer.is_empty() {
+                        None
+                    } else {
+                        Some(pend.referer.as_str())
+                    };
+                    let res = match http::HttpFetcher::new() {
+                        Ok(f) => {
+                            updates::download_file(&f, &pend.url, referer, &pend.folder, &pend.title)
+                        }
+                        Err(e) => Err(format!("下载出错：{e}")),
+                    };
+                    let _ = tx_d.send(UiEvent::FlingDl(pend, res));
+                });
+            }
+        }
+        if let Some(g) = do_fling_cover {
+            // C# 3668：ProgressForm + 后台线程 TryFetchSteamCover(g, g)。
+            let tx_fc = menu_tx.clone();
+            let dir = f5_dir.clone().unwrap_or_default();
+            std::thread::spawn(move || {
+                let ok = match http::HttpFetcher::new() {
+                    Ok(f) => {
+                        let cdir = covers::covers_dir(&dir);
+                        let mut ids = covers::load_cover_ids(&covers::cover_ids_path(&cdir));
+                        covers::try_fetch_steam_cover(&f, &cdir, &g, &g, &mut ids).is_some()
+                    }
+                    Err(_) => false,
+                };
+                let _ = tx_fc.send(UiEvent::FlingCover(g, ok));
+            });
+        }
     };
 
     run_live(initial, dark_title, !serve, poll, on_input)
@@ -1551,6 +2049,178 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
 
 /// F5 / 工具栏刷新按钮（C# btnRefresh 655：清封面缓存 → 重扫 → PruneNegativeCache → StartPlatformScan）。
 /// UI 线程内调用：只做本地重扫与调度，Steam 检测放后台线程（契约 §4）。
+/// 打开 FLiNG 信息对话框（C# ShowFlingInfo 3456）。
+/// "添加新游戏"入口 game=None：q 空不自动加载，只显示提示文案；
+/// "查看 FLiNG 修改器信息"入口 game=Some(g)：预填并立即发起加载。
+/// 返回工作线程请求 (gen, q)；None = 无需加载。
+fn fling_open(st: &mut UiState, game: Option<String>) -> Option<(u64, String)> {
+    st.fling_gen += 1;
+    let gen = st.fling_gen;
+    let (q, title, loading) = match &game {
+        Some(g) => (g.clone(), format!("正在搜索 FLiNG：{g} ..."), true),
+        None => (
+            String::new(),
+            "输入游戏名回车搜索，或粘贴 FLiNG 页面链接回车直达".to_string(),
+            false,
+        ),
+    };
+    st.fling_dlg = Some(FlingData {
+        game,
+        caret: q.chars().count(),
+        q: q.clone(),
+        q_focus: false,
+        title,
+        files: Vec::new(),
+        sel: None,
+        scroll: 0.0,
+        final_link: String::new(),
+        loading,
+        gen,
+    });
+    st.dirty = true;
+    if loading {
+        Some((gen, q))
+    } else {
+        None
+    }
+}
+
+/// 发起一次 FLiNG 页面加载（C# load() 3682：q 空返回）。返回工作线程请求。
+fn fling_start_load(st: &mut UiState) -> Option<(u64, String)> {
+    let q = st.fling_dlg.as_ref()?.q.trim().to_string();
+    if q.is_empty() {
+        return None;
+    }
+    st.fling_gen += 1;
+    let gen = st.fling_gen;
+    let d = st.fling_dlg.as_mut().unwrap();
+    d.gen = gen;
+    d.q = q.clone();
+    d.caret = d.q.chars().count();
+    d.loading = true;
+    d.files.clear();
+    d.sel = None;
+    d.scroll = 0.0;
+    d.final_link = String::new();
+    d.title = if q.to_ascii_lowercase().starts_with("http") {
+        "正在加载 FLiNG 页面...".to_string()
+    } else {
+        format!("正在搜索 FLiNG：{q} ...")
+    };
+    Some((gen, q))
+}
+
+/// 下载成功弹窗关闭后续弹的"检索封面"确认（C# 3659-3666）。
+fn cover_confirm_modal(gname: &str) -> ModalData {
+    ModalData {
+        caption: "检索封面".to_string(),
+        text: format!(
+            "是否现在联网检索“{gname}”的封面与平台信息？\n（检索失败可稍后右键该游戏选“获取/更新封面”重试）"
+        ),
+        yes_no: true,
+        warn: false,
+        tag: Some(ModalTag::CoverConfirm(gname.to_string())),
+    }
+}
+
+/// 点击/Enter 列表行 → 解析下载参数（C# download 3554-3607）。
+/// 本地无该游戏目录时走 YesNo 确认模态（返回 None，点"是"后再启动下载）；
+/// 已有目录则直接返回待下载参数。
+fn fling_resolve_row(st: &mut UiState, dir: Option<&Path>, idx: usize) -> Option<PendingDl> {
+    let (game, final_link) = match st.fling_dlg.as_ref() {
+        Some(d) => (d.game.clone(), d.final_link.clone()),
+        None => return None,
+    };
+    let ff = match st.fling_dlg.as_ref().and_then(|d| d.files.get(idx).cloned()) {
+        Some(ff) => ff,
+        None => return None,
+    };
+    // C# 3557-3576：无游戏名 → 先按规范化名匹配已有游戏；否则标题截 " Trainer" 推断
+    let gname = match game {
+        Some(g) => g,
+        None => {
+            let norm = fling_normalize(&ff.title);
+            let found = if norm.is_empty() {
+                None
+            } else {
+                st.rows
+                    .iter()
+                    .find(|r| fling_normalize(&r.game) == norm)
+                    .map(|r| r.game.clone())
+            };
+            found.unwrap_or_else(|| {
+                let mut g = ff.title.clone();
+                if let Some(low) = g.to_lowercase().find(" trainer") {
+                    g.truncate(low);
+                }
+                let g = clean_game_name(&g);
+                let g = g.replace('.', " ").replace("  ", " ").trim().to_string();
+                if g.is_empty() {
+                    ff.title.clone()
+                } else {
+                    g
+                }
+            })
+        }
+    };
+    let folder = st
+        .rows
+        .iter()
+        .find(|r| r.game == gname)
+        .map(|r| r.folder.clone());
+    let is_new = !folder.as_ref().is_some_and(|f| f.is_dir());
+    let folder = if is_new {
+        match dir {
+            Some(root) => root.join(&gname),
+            None => {
+                st.modal = Some(ModalData {
+                    caption: "下载修改器".to_string(),
+                    text: "修改器目录未设置。".to_string(),
+                    yes_no: false,
+                    warn: true,
+                    tag: None,
+                });
+                return None;
+            }
+        }
+    } else {
+        folder.unwrap()
+    };
+    let safe_name = {
+        let s = sanitize_download_name(&ff.title);
+        if s.is_empty() {
+            "Trainer-FLiNG".to_string()
+        } else {
+            s
+        }
+    };
+    let pend = PendingDl {
+        title: ff.title,
+        url: ff.url,
+        gname,
+        folder,
+        is_new,
+        referer: final_link,
+        safe_name,
+    };
+    if is_new {
+        // C# 3595-3605：YesNo 确认；点"是"后才建目录并下载
+        st.modal = Some(ModalData {
+            caption: "下载修改器".to_string(),
+            text: format!(
+                "本地没有“{}”的修改器目录。\n将在修改器目录下新建文件夹并下载该修改器，随后自动扫描登记并尝试获取封面，是否继续？",
+                pend.gname
+            ),
+            yes_no: true,
+            warn: false,
+            tag: Some(ModalTag::DlConfirm(pend)),
+        });
+        None
+    } else {
+        Some(pend)
+    }
+}
+
 fn refresh_scan(
     shared: &Arc<Mutex<UiState>>,
     dir: &Path,
@@ -2217,6 +2887,28 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
             text: p.text.clone(),
             done: p.done,
             total: p.total,
+        }),
+        // C# ShowFlingInfo 3456：文件列表两列（修改器文件 / 日期 yyyy-MM-dd）
+        fling: st.fling_dlg.as_ref().map(|d| FlingFrame {
+            caption: "FLiNG 修改器信息".to_string(),
+            query: d.q.clone(),
+            caret: d.caret,
+            caret_on: st.caret_on && d.q_focus,
+            q_focus: d.q_focus,
+            title: d.title.clone(),
+            files: d
+                .files
+                .iter()
+                .map(|f| FlingFileRow {
+                    title: f.title.clone(),
+                    date: f
+                        .date
+                        .map(|dt| dt.format("%Y-%m-%d").to_string())
+                        .unwrap_or_default(),
+                })
+                .collect(),
+            sel: d.sel,
+            scroll: d.scroll,
         }),
     }
 }

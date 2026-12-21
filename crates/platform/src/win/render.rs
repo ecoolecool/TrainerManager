@@ -166,6 +166,37 @@ pub struct ProgressFrame {
     pub total: usize,
 }
 
+/// FLiNG 信息对话框文件列表行（app 侧已把日期格式化为 "yyyy-MM-dd"，空 = 无日期）。
+#[derive(Clone)]
+pub struct FlingFileRow {
+    pub title: String,
+    pub date: String,
+}
+
+/// FLiNG 信息对话框（C# ShowFlingInfo 3456：搜索框 + 状态行 + 附件列表；
+/// 窗口内 overlay 实现，偏差记提交信息）。
+#[derive(Clone)]
+pub struct FlingFrame {
+    /// 标题栏文字（"FLiNG 修改器信息"）。
+    pub caption: String,
+    /// 搜索框内容。
+    pub query: String,
+    /// 插入符（字符下标）。
+    pub caret: usize,
+    /// 插入符闪烁相位。
+    pub caret_on: bool,
+    /// 搜索框聚焦（true 才画插入符）。
+    pub q_focus: bool,
+    /// lblTitle 状态行（加载/结果提示）。
+    pub title: String,
+    /// 文件列表行。
+    pub files: Vec<FlingFileRow>,
+    /// 选中行下标。
+    pub sel: Option<usize>,
+    /// 列表滚动量（逻辑像素）。
+    pub scroll: f32,
+}
+
 /// 一帧不可变快照：主线程泵消息，渲染只读快照（契约 §4 线程模型）。
 #[derive(Clone)]
 pub struct FrameSnapshot {
@@ -189,6 +220,9 @@ pub struct FrameSnapshot {
     pub sb_drag: Option<u8>,
     /// 右键菜单（None = 不画；盖在所有面板之上）。
     pub ctx_menu: Option<CtxMenuFrame>,
+    /// FLiNG 信息对话框（None = 不画；C# ShowFlingInfo，overlay 实现，
+    /// 画在右键菜单之后、模态之前——确认模态盖在弹窗上）。
+    pub fling: Option<FlingFrame>,
     /// DarkMsg 模态框（None = 不画；最顶层，期间其余输入被 app 忽略）。
     pub modal: Option<ModalFrame>,
     /// 输入对话框（None = 不画；期间其余输入被 app 忽略，仅本框可交互）。
@@ -582,6 +616,10 @@ impl Gfx {
             // 右键菜单（overlay 最上层，C# ContextMenuStrip）
             if let Some(cm) = &frame.ctx_menu {
                 self.draw_ctx_menu(&rt, cm, s, client_w / s, client_h / s, frame.mouse);
+            }
+            // FLiNG 信息对话框（C# ShowFlingInfo；确认模态在其上）
+            if let Some(fd) = &frame.fling {
+                self.draw_fling(&rt, fd, s, client_w / s, client_h / s, frame.mouse);
             }
             // DarkMsg 模态框（最顶层；C# DarkMsgForm）
             if let Some(md) = &frame.modal {
@@ -1729,5 +1767,80 @@ impl Gfx {
         }
         // 取消（C# btnCancel：只置 Canceled，不关框——✕ 才关；Rust 侧两者都关，偏差记提交信息）
         self.draw_plain_btn(rt, "取消", lay.btn_cancel, s, mouse);
+    }
+
+    // ---- FLiNG 信息对话框（C# ShowFlingInfo 3456；窗口内 overlay，几何对齐） ----
+
+    fn draw_fling(
+        &self,
+        rt: &ID2D1RenderTarget,
+        f: &FlingFrame,
+        s: f32,
+        client_w: f32,
+        client_h: f32,
+        mouse: Option<(f32, f32)>,
+    ) {
+        use crate::win::layout::{est_text_w, fling_layout, INPUT_FONT, FLING_ROW_H};
+        let pal = self.frame.palette;
+        let lay = fling_layout(client_w, client_h);
+        self.draw_overlay_chrome(rt, &f.caption, lay.x, lay.y, lay.cw, lay.ch, lay.close, s, mouse);
+        // lblQ "搜索"（C# 16,18；与搜索框同基线）
+        self.draw_text(rt, "搜索", &self.body_fmt, (lay.x + 16.0) * s, lay.hint.y * s, 40.0 * s, 18.0 * s, pal.sub_text);
+        // txtQ（C# TextBox：ColInputBg 底 + FixedSingle 1px 边框）
+        let t = lay.qbox;
+        self.fill_rect(rt, t.x * s, t.y * s, t.w * s, t.h * s, pal.input_bg);
+        self.stroke_round(rt, t.x * s, t.y * s, t.w * s, t.h * s, 0.0, pal.border);
+        let ty = t.y + (t.h - 16.0) / 2.0;
+        self.draw_text(rt, &f.query, &self.body_fmt, (t.x + 3.0) * s, ty * s, (t.w - 6.0) * s, 16.0 * s, pal.text);
+        // 插入符（聚焦且闪烁相位亮时）
+        if f.q_focus && f.caret_on {
+            let prefix: String = f.query.chars().take(f.caret).collect();
+            let cx = t.x + 3.0 + est_text_w(&prefix, INPUT_FONT);
+            self.fill_rect(rt, cx * s, (t.y + 4.0) * s, if s > 1.0 { s } else { 1.0 }, (t.h - 8.0) * s, pal.text);
+        }
+        // btnQ "搜索" / btnOpen "打开官方页面"（次级样式）
+        self.draw_plain_btn(rt, "搜索", lay.btn_q, s, mouse);
+        self.draw_plain_btn(rt, "打开官方页面", lay.btn_open, s, mouse);
+        // lblHint（C# 492,19，ColSubText）
+        self.draw_text(rt, "点击列表中的修改器即可下载", &self.body_fmt, lay.hint.x * s, lay.hint.y * s, lay.hint.w * s, 18.0 * s, pal.sub_text);
+        // lblTitle 状态行（C# 16,50）
+        if !f.title.is_empty() {
+            self.draw_text(rt, &f.title, &self.body_fmt, lay.title.x * s, lay.title.y * s, lay.title.w * s, 18.0 * s, pal.sub_text);
+        }
+        // lvT（C# Details 两列：修改器文件 480 / 日期铺满余量，v5.30 fitCols）
+        let col2 = (lay.list.w - 480.0).max(80.0);
+        let col1 = lay.list.w - col2;
+        let hd = lay.list_header;
+        self.fill_rect(rt, hd.x * s, hd.y * s, hd.w * s, hd.h * s, pal.row_alt);
+        self.draw_text(rt, "修改器文件", &self.small_fmt, (hd.x + 8.0) * s, (hd.y + (hd.h - 16.0) / 2.0) * s, col1 * s, 16.0 * s, pal.sub_text);
+        self.draw_text(rt, "日期", &self.small_fmt, (hd.x + col1 + 8.0) * s, (hd.y + (hd.h - 16.0) / 2.0) * s, (col2 - 8.0) * s, 16.0 * s, pal.sub_text);
+        // 数据区（裁剪：滚出视区的行不画到框外）
+        let b = lay.list_body;
+        unsafe {
+            let clip = rect_f(b.x * s, b.y * s, b.w * s, b.h * s);
+            rt.PushAxisAlignedClip(&clip as *const _, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        for (i, ff) in f.files.iter().enumerate() {
+            let y = b.y + i as f32 * FLING_ROW_H - f.scroll;
+            if y + FLING_ROW_H <= b.y || y >= b.y + b.h {
+                continue;
+            }
+            let sel = f.sel == Some(i);
+            let bg = if sel { pal.card_sel1 } else if i % 2 == 1 { pal.row_alt } else { pal.row };
+            self.fill_rect(rt, b.x * s, y * s, b.w * s, FLING_ROW_H * s, bg);
+            if sel {
+                // 选中行左缘 2px 强调条（与主列表一致）
+                self.fill_rect(rt, b.x * s, y * s, 2.0 * s, FLING_ROW_H * s, pal.accent);
+            }
+            let fg = if sel { pal.sel_text } else { pal.row_text };
+            let tyy = (y + (FLING_ROW_H - 16.0) / 2.0) * s;
+            self.draw_text(rt, &ff.title, &self.body_fmt, (b.x + 8.0) * s, tyy, (col1 - 12.0) * s, 16.0 * s, fg);
+            self.draw_text(rt, &ff.date, &self.body_fmt, (b.x + col1 + 8.0) * s, tyy, (col2 - 8.0) * s, 16.0 * s, pal.sub_text);
+        }
+        unsafe {
+            rt.PopAxisAlignedClip();
+        }
+        // 列表外框 1px
+        self.stroke_round(rt, lay.list.x * s, lay.list.y * s, lay.list.w * s, lay.list.h * s, 0.0, pal.border);
     }
 }

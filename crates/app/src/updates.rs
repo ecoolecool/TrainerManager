@@ -208,6 +208,102 @@ pub fn download_latest(fetcher: &dyn Fetcher, link: &str, folder: &Path) -> Resu
     Ok(DownloadedFile { out_path: final_path, file_name, folder: folder.to_path_buf() })
 }
 
+// ---------- FLiNG 信息对话框（C# ShowFlingInfo 3456 的加载与下载编排） ----------
+
+/// 一次页面加载的结果（C# `load(q)` 3682-3752 工作线程段的产出）。
+pub struct FlingPageResult {
+    /// 原始查询词（缓存键；C# `flingInfo[q]` 用原始词，不是规范化名）。
+    pub q: String,
+    /// 搜索命中的帖子（None = 没匹配到，或链接模式直达）。
+    pub info: Option<FlingInfo>,
+    /// 帖子页链接（空 = 没找到匹配页面）。
+    pub link: String,
+    /// 附件文件列表（C# `FetchFlingFiles` 3223）。
+    pub files: Vec<tm_core::model::FlingFile>,
+}
+
+/// 加载 FLiNG 页面（同步，工作线程调用）。q 以 http 开头 → 链接模式直达；
+/// 否则按搜索接口匹配帖子再抓附件页（C# 3694-3712 顺序）。
+/// 任何一步失败都表现为 link 为空 → 上层显示"没有找到"文案。
+pub fn load_fling_page(fetcher: &dyn Fetcher, q: &str) -> FlingPageResult {
+    let q = q.trim();
+    let mut info = None;
+    let mut link = String::new();
+    if q.to_ascii_lowercase().starts_with("http") {
+        link = q.to_string();
+    } else if let Ok(json) = fetcher.get_text(&search_url(q)) {
+        if let Some(fi) = parse_fling_posts(&json, q) {
+            link = fi.link.clone();
+            info = Some(fi);
+        }
+    }
+    let files = if link.is_empty() {
+        Vec::new()
+    } else {
+        fetcher
+            .get_text(&link)
+            .map(|html| parse_attachment_links(&html))
+            .unwrap_or_default()
+    };
+    FlingPageResult { q: q.to_string(), info, link, files }
+}
+
+/// 魔数纠正扩展名 + 取最终文件名（C# 3334-3343 `FixTrainerExt`；
+/// 从 `download_latest` 抽出共用）。
+fn fix_extension(bytes: &[u8], out_path: &Path) -> PathBuf {
+    let cur_ext = out_path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+        .unwrap_or_default();
+    if !matches!(cur_ext.as_str(), ".exe" | ".zip" | ".rar" | ".7z") {
+        if let Some(ext) = guess_extension(bytes) {
+            let mut s = out_path.as_os_str().to_os_string();
+            s.push(ext);
+            let renamed = PathBuf::from(s);
+            if std::fs::rename(out_path, &renamed).is_ok() {
+                return renamed;
+            }
+        }
+    }
+    out_path.to_path_buf()
+}
+
+/// 下载 FLiNG 信息对话框里点选的文件（C# `download` 3554-3680 的
+/// `DownloadFileCore` 段；文件夹已由调用方解析/创建好）。
+/// 错误文案对齐 C#："下载超时" / "下载的文件无效"（超时判定基于 reqwest
+/// 报错串而非 curl 退出码，偏差记提交信息）。
+pub fn download_file(
+    fetcher: &dyn Fetcher,
+    url: &str,
+    referer: Option<&str>,
+    folder: &Path,
+    title: &str,
+) -> Result<DownloadedFile, String> {
+    let mut safe = sanitize_download_name(title);
+    if safe.is_empty() {
+        safe = "Trainer-FLiNG".to_string();
+    }
+    let out_path = folder.join(&safe);
+    let bytes = fetcher.get_bytes_ref(url, referer).map_err(|e| {
+        let m = e.to_string();
+        if m.contains("timed out") {
+            "下载超时".to_string()
+        } else {
+            format!("下载出错：{m}")
+        }
+    })?;
+    if bytes.len() < 100 {
+        return Err("下载的文件无效".to_string());
+    }
+    std::fs::write(&out_path, &bytes).map_err(|e| format!("写入失败：{e}"))?;
+    let final_path = fix_extension(&bytes, &out_path);
+    let file_name = final_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    Ok(DownloadedFile { out_path: final_path, file_name, folder: folder.to_path_buf() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,6 +447,92 @@ mod tests {
         let e3 = download_latest(&m3, "https://flingtrainer.com/hk/", &d).unwrap_err();
         assert!(e3.contains("下载失败"));
         assert!(std::fs::read_dir(&d).unwrap().next().is_none()); // 失败不留垃圾文件
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// FLiNG 信息对话框编排用 mock：搜索接口返回 SAMPLE，帖子页返回附件 HTML。
+    struct PageMock {
+        no_match: bool,
+    }
+    impl Fetcher for PageMock {
+        fn get_text(&self, url: &str) -> Result<String, FetchError> {
+            if url.contains("wp-json") {
+                if self.no_match {
+                    return Ok(r#"{"posts":[]}"#.to_string());
+                }
+                return Ok(SAMPLE.to_string());
+            }
+            Ok(r#"<a class="attachment-link" href="https://dl.example.com/t.zip" title="HK Trainer v3">updated 2026-07-01</a>"#.to_string())
+        }
+        fn get_bytes(&self, _url: &str) -> Result<Vec<u8>, FetchError> {
+            Err(FetchError::Network("no".into()))
+        }
+    }
+
+    #[test]
+    fn load_page_search_mode() {
+        let r = load_fling_page(&PageMock { no_match: false }, "Hollow Knight");
+        assert_eq!(r.link, "https://flingtrainer.com/hk/");
+        assert!(r.info.is_some());
+        assert_eq!(r.files.len(), 1);
+        assert_eq!(r.files[0].title, "HK Trainer v3");
+    }
+
+    #[test]
+    fn load_page_url_mode_skips_search() {
+        let r = load_fling_page(&PageMock { no_match: false }, "https://flingtrainer.com/hk/");
+        assert_eq!(r.link, "https://flingtrainer.com/hk/");
+        assert!(r.info.is_none(), "链接模式没有 FlingInfo");
+        assert_eq!(r.files.len(), 1);
+    }
+
+    #[test]
+    fn load_page_no_match() {
+        let r = load_fling_page(&PageMock { no_match: true }, "Elden Ring");
+        assert!(r.link.is_empty());
+        assert!(r.files.is_empty());
+    }
+
+    /// download_file 用 mock：可注入超时/小文件/正常字节。
+    struct Dl2Mock {
+        fail: Option<FetchError>,
+        small: bool,
+    }
+    impl Fetcher for Dl2Mock {
+        fn get_text(&self, _url: &str) -> Result<String, FetchError> {
+            Ok(String::new())
+        }
+        fn get_bytes(&self, _url: &str) -> Result<Vec<u8>, FetchError> {
+            Err(FetchError::Network("no".into()))
+        }
+        fn get_bytes_ref(&self, _url: &str, _referer: Option<&str>) -> Result<Vec<u8>, FetchError> {
+            if let Some(e) = &self.fail {
+                return Err(FetchError::Network(e.to_string()));
+            }
+            if self.small {
+                return Ok(vec![0u8; 10]);
+            }
+            let mut v = vec![b'P', b'K'];
+            v.extend(std::iter::repeat(b'x').take(200));
+            Ok(v)
+        }
+    }
+
+    #[test]
+    fn download_file_error_and_success() {
+        let d = std::env::temp_dir().join(format!("tm_df_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        // 超时 → "下载超时"
+        let e = download_file(&Dl2Mock { fail: Some(FetchError::Network("operation timed out".into())), small: false }, "https://x/t", None, &d, "Trainer").unwrap_err();
+        assert_eq!(e, "下载超时");
+        // <100 字节 → "下载的文件无效"，不留垃圾文件
+        let e2 = download_file(&Dl2Mock { fail: None, small: true }, "https://x/t", None, &d, "Trainer").unwrap_err();
+        assert_eq!(e2, "下载的文件无效");
+        assert!(std::fs::read_dir(&d).unwrap().next().is_none());
+        // 成功：标题非法字符被 sanitize，魔数补 .zip
+        let out = download_file(&Dl2Mock { fail: None, small: false }, "https://x/t", None, &d, "HK Trainer v3: beta").unwrap();
+        assert_eq!(out.file_name, "HK Trainer v3. beta.zip");
+        assert!(out.out_path.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

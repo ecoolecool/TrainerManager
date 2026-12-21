@@ -592,9 +592,125 @@ pub fn progress_layout(client_w: f32, client_h: f32) -> ProgressLayout {
     }
 }
 
+// ---- FLiNG 信息对话框（C# ShowFlingInfo 3456：700×560，MinSize 560×420） ----
+// 偏差（记入提交信息）：C# 是 CenterParent 独立 Form（frmFlingInfo），这里为
+// 主窗口内 overlay。控件坐标是 C# 纯客户区坐标，整体下移 MODAL_TITLE_H。
+
+/// 对话框宽（C# ClientSize 700）。
+pub const FLING_W: f32 = 700.0;
+/// 对话框高（C# ClientSize 560）。
+pub const FLING_H: f32 = 560.0;
+/// 最小宽（C# MinimumSize.Width = 560）。
+pub const FLING_MIN_W: f32 = 560.0;
+/// 最小高（C# MinimumSize.Height = 420）。
+pub const FLING_MIN_H: f32 = 420.0;
+/// 列表行高（偏差：C# ListView 默认约 22，这里与主列表统一 32 保证点击精度）。
+pub const FLING_ROW_H: f32 = 30.0;
+
+/// FLiNG 信息框几何：close = ✕；qbox = 搜索框；btn_q/btn_open = 两按钮；
+/// hint = "点击列表中的修改器即可下载"；title = lblTitle 状态行；
+/// list = 整个 ListView 区（含表头）；list_header = 表头行；list_body = 数据区。
+pub struct FlingLayout {
+    pub x: f32,
+    pub y: f32,
+    pub cw: f32,
+    pub ch: f32,
+    pub close: Rect,
+    pub qbox: Rect,
+    pub btn_q: Rect,
+    pub btn_open: Rect,
+    pub hint: Rect,
+    pub title: Rect,
+    pub list: Rect,
+    pub list_header: Rect,
+    pub list_body: Rect,
+}
+
+/// FLiNG 信息框布局：700×560 夹取到客户区（不小于 MinSize 560×420），居中。
+/// C# 坐标：lblQ(16,18)、txtQ(52,14,250×23)、btnQ(310,14,60)、
+/// btnOpen(378,14,104)、lblHint(492,19)、lblTitle(16,50)、
+/// lvT(16,78,652×430，Anchor 四边铺满) → 宽随 cw 伸缩。
+pub fn fling_layout(client_w: f32, client_h: f32) -> FlingLayout {
+    let cw = FLING_W.min((client_w - 24.0).max(FLING_MIN_W.min(client_w)));
+    let ch = FLING_H.min((client_h - 24.0).max(FLING_MIN_H.min(client_h)));
+    let x = ((client_w - cw) / 2.0).max(0.0);
+    let y = ((client_h - ch) / 2.0).max(0.0);
+    let top = y + MODAL_TITLE_H;
+    // lvT 宽 652 = 700-32-16；随宽度伸缩（Anchor Top|Bottom|Left|Right）
+    let list_w = cw - 32.0;
+    let list_h = ch - MODAL_TITLE_H - 78.0 - 16.0;
+    FlingLayout {
+        x,
+        y,
+        cw,
+        ch,
+        close: Rect::new(x + cw - 36.0, y + 4.0, 30.0, 24.0),
+        // C# lblQ(16,18)：渲染在 draw 里画文字，命中区并入 qbox 左侧不必单独测
+        qbox: Rect::new(x + 52.0, top + 14.0, 250.0, 24.0),
+        btn_q: Rect::new(x + 310.0, top + 13.0, 60.0, 26.0),
+        btn_open: Rect::new(x + 378.0, top + 13.0, 104.0, 26.0),
+        hint: Rect::new(x + 492.0, top + 17.0, 180.0, 20.0),
+        // lblTitle(16,50) → top+50；单行高 20
+        title: Rect::new(x + 16.0, top + 48.0, list_w, 20.0),
+        list: Rect::new(x + 16.0, top + 78.0, list_w, list_h),
+        list_header: Rect::new(x + 16.0, top + 78.0, list_w, FILE_HEADER_H),
+        list_body: Rect::new(x + 16.0, top + 78.0 + FILE_HEADER_H, list_w, list_h - FILE_HEADER_H),
+    }
+}
+
+/// 列表数据区行命中：返回行下标（越界/表头 None）。scroll = 已滚动像素。
+pub fn fling_row_at(lay: &FlingLayout, y: f32, scroll: f32, count: usize) -> Option<usize> {
+    if y < lay.list_body.y || y >= lay.list_body.y + lay.list_body.h {
+        return None;
+    }
+    let i = ((y - lay.list_body.y + scroll) / FLING_ROW_H) as usize;
+    if i < count {
+        Some(i)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fling_layout_geometry() {
+        // 大窗口：700×560 原尺寸居中
+        let lay = fling_layout(1200.0, 900.0);
+        assert_eq!((lay.cw, lay.ch), (700.0, 560.0));
+        assert_eq!(lay.x, 250.0);
+        assert_eq!(lay.y, 170.0);
+        // 控件相对面板偏移：qbox(52, 32+14)、btn_open 右缘 378+104=482 < cw-16
+        assert_eq!(lay.qbox.x - lay.x, 52.0);
+        assert_eq!(lay.qbox.y - lay.y, 32.0 + 14.0);
+        assert!(lay.btn_open.x + lay.btn_open.w <= lay.x + lay.cw - 16.0);
+        // 列表区四边距 16；表头在数据区上方
+        assert_eq!(lay.list.x - lay.x, 16.0);
+        assert_eq!(lay.list.y - lay.y, 32.0 + 78.0);
+        assert!(lay.list_body.y > lay.list_header.y);
+        assert!((lay.list_body.y + lay.list_body.h) <= lay.y + lay.ch);
+        // 客户区大于 MinSize：随客户区缩边（四周留 12px），不触发 560×420 下限
+        let small = fling_layout(600.0, 460.0);
+        assert_eq!((small.cw, small.ch), (576.0, 436.0));
+        // 极小窗口：不超过客户区
+        let tiny = fling_layout(500.0, 400.0);
+        assert!(tiny.cw <= 500.0 && tiny.ch <= 400.0);
+    }
+
+    #[test]
+    fn fling_row_hit_bounds() {
+        let lay = fling_layout(1200.0, 900.0);
+        // 数据区第一行中心 / 第三行 / 表头上 / 越界
+        let y0 = lay.list_body.y + 1.0;
+        assert_eq!(fling_row_at(&lay, y0, 0.0, 3), Some(0));
+        assert_eq!(fling_row_at(&lay, y0 + FLING_ROW_H * 2.0, 0.0, 3), Some(2));
+        assert_eq!(fling_row_at(&lay, lay.list_header.y + 2.0, 0.0, 3), None);
+        assert_eq!(fling_row_at(&lay, y0 + FLING_ROW_H * 2.0, 0.0, 2), None, "只有 2 行时第 3 行 None");
+        // 滚动后：视觉上第一行对应下标 scroll/ROW_H
+        assert_eq!(fling_row_at(&lay, y0, FLING_ROW_H, 5), Some(1));
+    }
 
     #[test]
     fn list_cols_fill_last_column() {
