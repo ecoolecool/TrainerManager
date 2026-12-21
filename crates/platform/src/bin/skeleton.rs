@@ -8,12 +8,12 @@ use tm_core::config::Theme;
 
 fn demo_frame(mode: ViewMode) -> FrameSnapshot {
     let items = vec![
-        TileItem { title: "Hollow Knight".into(), subtitle: Some("Steam".into()), installed: true, badge: Some(BadgeKind::New), cover: None },
-        TileItem { title: "空洞骑士".into(), subtitle: Some("Steam".into()), installed: true, badge: None, cover: None },
-        TileItem { title: "Elden Ring".into(), subtitle: Some("Steam".into()), installed: false, badge: Some(BadgeKind::Upd), cover: None },
-        TileItem { title: "Control".into(), subtitle: Some("Epic".into()), installed: true, badge: None, cover: None },
-        TileItem { title: "Cyberpunk 2077".into(), subtitle: Some("GOG".into()), installed: false, badge: None, cover: None },
-        TileItem { title: "Stardew Valley".into(), subtitle: Some("Steam".into()), installed: true, badge: None, cover: None },
+        TileItem { title: "Hollow Knight".into(), subtitle: Some("Steam".into()), installed: true, badge: Some(BadgeKind::New), cover: None, tip: None },
+        TileItem { title: "空洞骑士".into(), subtitle: Some("Steam".into()), installed: true, badge: None, cover: None, tip: None },
+        TileItem { title: "Elden Ring".into(), subtitle: Some("Steam".into()), installed: false, badge: Some(BadgeKind::Upd), cover: None, tip: Some("FLiNG 有新版本 2026-07-01".into()) },
+        TileItem { title: "Control".into(), subtitle: Some("Epic".into()), installed: true, badge: None, cover: None, tip: None },
+        TileItem { title: "Cyberpunk 2077".into(), subtitle: Some("GOG".into()), installed: false, badge: None, cover: None, tip: None },
+        TileItem { title: "Stardew Valley".into(), subtitle: Some("Steam".into()), installed: true, badge: None, cover: None, tip: None },
     ];
     FrameSnapshot {
         mode,

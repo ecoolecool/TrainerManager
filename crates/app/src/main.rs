@@ -177,6 +177,8 @@ struct UiState {
     drag_sb: Option<(u8, f32)>,
     /// 排序下拉弹层展开中。
     sort_open: bool,
+    /// "以管理员运行"勾选（C# chkAdmin.Checked；运行/双击运行时生效，不持久化）。
+    admin: bool,
     /// 图块视图当前显示的游戏序列（build_frame 写，点击坐标映射用）。
     vis_games: Vec<String>,
     /// 筛选+排序后的平铺条目 (游戏, 路径, 修改时间)——C# `current`，RunEntry 回退用。
@@ -189,6 +191,10 @@ struct UiState {
     root_path: Option<PathBuf>,
     /// 鼠标位置（逻辑像素；None = 窗口外）。悬停高亮用。
     mouse: Option<(f32, f32)>,
+    /// 最近一次事件的客户端尺寸（逻辑像素；键盘导航 ensure-visible 用，
+    /// 默认 = 窗口初始客户区）。
+    cli_w: f32,
+    cli_h: f32,
     /// 右键菜单弹出位置（客户端逻辑坐标；C# lstGames ContextMenuStrip，overlay 实现）。
     ctx_menu: Option<(f32, f32)>,
     /// DarkMsg 模态框（None = 不显示；显示期间其余输入被吞，C# ShowDialog 语义）。
@@ -713,12 +719,15 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
         scroll_right: 0.0,
         drag_sb: None,
         sort_open: false,
+        admin: false,
         vis_games: Vec::new(),
         cur_flat: Vec::new(),
         list_paths: Vec::new(),
         root: root_disp.clone(),
         root_path: trainer_dir.clone(),
         mouse: None,
+        cli_w: 1084.0,
+        cli_h: 721.0,
         ctx_menu: None,
         modal: None,
         input: None,
@@ -1756,6 +1765,43 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                     } else if vk == 0x0D {
                         // Enter = C# RunSelected
                         run_selected(&mut st);
+                    } else if matches!(vk, 0x26 | 0x28 | 0x20 | 0x21 | 0x23 | 0x24) {
+                        // 左游戏列表键盘导航（C# ListBox 原生方向键 + EnsureGameSelected 947）。
+                        // 键位：↑0x26 ↓0x28 PgUp0x21 PgDn0x20 Home0x24 End0x23。
+                        let count = st.vis_games.len() + 1;
+                        let cur = match &st.sel_game {
+                            None => 0usize,
+                            Some(g) => st.vis_games.iter().position(|n| n == g).map_or(0, |i| i + 1),
+                        };
+                        let view_h = st.cli_h - game_list_top() - STATUS_H;
+                        let page = ((view_h / GAME_ITEM_H).floor()).max(1.0) as usize;
+                        let target = match vk {
+                            0x26 => cur.saturating_sub(1),
+                            0x28 => (cur + 1).min(count - 1),
+                            0x21 => cur.saturating_sub(page),
+                            0x20 => (cur + page).min(count - 1),
+                            0x24 => 0,
+                            _ => count - 1, // 0x23 End
+                        };
+                        if target != cur {
+                            st.sel_game = if target == 0 {
+                                None
+                            } else {
+                                Some(st.vis_games[target - 1].clone())
+                            };
+                            st.sel_file = None;
+                            st.scroll_right = 0.0;
+                            // EnsureGameSelected：选中行保持可视（页顶对齐 C# 953-954）
+                            let top = (st.scroll_left / GAME_ITEM_H).floor() as i64;
+                            if (target as i64) < top {
+                                st.scroll_left = target as f32 * GAME_ITEM_H;
+                            } else if target as i64 >= top + page as i64 {
+                                st.scroll_left = (target as i64 + 1 - page as i64) as f32 * GAME_ITEM_H;
+                            }
+                            let content_h = count as f32 * GAME_ITEM_H;
+                            st.scroll_left = clamp_scroll(st.scroll_left, content_h, view_h);
+                            st.dirty = true;
+                        }
                     } else if vk == 0x1B {
                         // Esc：先收右键菜单/工具栏弹层，再收排序弹层
                         if st.ctx_menu.take().is_some()
@@ -2067,6 +2113,11 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                     st.scroll_right = 0.0;
                                     st.dirty = true;
                                 }
+                                Some(RightTarget::AdminCheck) => {
+                                    // C# chkAdmin.CheckedChanged：仅切换勾选，无其他副作用。
+                                    st.admin = !st.admin;
+                                    st.dirty = true;
+                                }
                                 None => {
                                     if st.sort_open {
                                         st.sort_open = false;
@@ -2129,16 +2180,9 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                             }
                         }
                     } else if x >= RIGHT_X && st.sel_game.is_some() {
-                        // 列表行双击 → 运行（C# lvFiles 双击）
-                        let count = st.list_paths.len();
-                        if let Some(i) = file_index_at(y, st.scroll_right, count) {
-                            if let Some(p) = st.list_paths.get(i) {
-                                let _ = tm_platform::win::shell::run_trainer(
-                                    &p.to_string_lossy(),
-                                    false,
-                                );
-                            }
-                        }
+                        // 列表行双击 → 运行（C# lvFiles.DoubleClick → RunSelected，4085：
+                        // 遵循"以管理员运行"勾选）。选中行即命中行，故直接 RunSelected。
+                        run_selected(&mut st);
                     }
                 }
                 InputEvent::Scroll { x, y, dy, client_w, client_h } => {
@@ -2171,7 +2215,7 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                         st.dirty = true;
                     }
                 }
-                InputEvent::Move { x, y, client_w: _, client_h } => {
+                InputEvent::Move { x, y, client_w, client_h } => {
                     // thumb 拖拽（C# DarkVScroll.OnMouseMove）：绝对映射，出界夹取
                     if let Some((side, off)) = st.drag_sb {
                         if side == 0 {
@@ -2191,6 +2235,8 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                         st.mouse = Some((x, y));
                         st.dirty = true;
                     }
+                    st.cli_w = client_w;
+                    st.cli_h = client_h;
                 }
                 InputEvent::Up { .. } => {
                     // 松开左键 → 结束 thumb 拖拽（C# DarkVScroll.OnMouseUp）
@@ -3126,8 +3172,15 @@ fn run_selected(st: &mut UiState) {
         None
     };
     if let Some(p) = path {
-        if let Err(e) = tm_platform::win::shell::run_trainer(&p.to_string_lossy(), false) {
-            eprintln!("启动修改器失败: {e}");
+        // C# RunSelected 4077：chkAdmin.Checked → psi.Verb = "runas"；失败弹 DarkMsg 警告。
+        if let Err(e) = tm_platform::win::shell::run_trainer(&p.to_string_lossy(), st.admin) {
+            st.modal = Some(ModalData {
+                caption: "修改器管理器".to_string(),
+                text: format!("无法运行:\r\n{e}"),
+                yes_no: false,
+                warn: true,
+                tag: None,
+            });
         }
     }
 }
@@ -3322,12 +3375,20 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
                         sub.push(p.as_str().to_string());
                     }
                     sub.push(format_size(r.size));
+                    // C# tileTip 4000/4015：FLiNG 有新版本 → 悬停提示新版本日期。
+                    let tip = match fling.get(&r.game) {
+                        Some(fi) if fi.has_update => {
+                            fi.modified.map(|d| format!("FLiNG 有新版本 {}", d.format("%Y-%m-%d")))
+                        }
+                        _ => None,
+                    };
                     TileItem {
                         title: r.game.clone(),
                         subtitle: Some(sub.join(" · ")),
                         installed: r.platform.is_some(),
                         badge,
                         cover: r.cover.clone(),
+                        tip,
                     }
                 })
                 .collect()
@@ -3433,6 +3494,7 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
             tiles: list.is_none(),
             sort_idx: st.sort_idx,
             sort_open: st.sort_open,
+            admin: st.admin,
         }),
         list: list.map(|rows_| ListFrame { rows: rows_, selected: list_sel }),
         status: Some(status),

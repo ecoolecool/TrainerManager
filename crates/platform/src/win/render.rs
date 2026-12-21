@@ -39,6 +39,8 @@ pub struct TileItem {
     pub installed: bool,
     pub badge: Option<BadgeKind>,
     pub cover: Option<RgbaImage>,
+    /// 悬停提示（C# tileTip 4015-4016："FLiNG 有新版本 yyyy-MM-dd"；None = 无）。
+    pub tip: Option<String>,
 }
 
 /// 工具栏一帧只读快照（app 的 ToolbarState 投影）。
@@ -107,6 +109,8 @@ pub struct RightBarFrame {
     pub tiles: bool,
     pub sort_idx: usize,
     pub sort_open: bool,
+    /// "以管理员运行"复选框勾选态（C# chkAdmin.Checked → psi.Verb="runas"）。
+    pub admin: bool,
 }
 
 /// 文件列表一帧快照。
@@ -274,9 +278,9 @@ impl std::error::Error for GfxError {}
 // ---- 布局常量（逻辑像素） ----
 // 磁贴/区域几何与命中测试共用 win/layout.rs（渲染与点击同一来源，杜绝漂移）。
 use crate::win::layout::{
-    list_cols, sb_geom, SbGeom, CARD_PAD, COVER, FILE_HEADER_H, FILE_ROW_H, FILE_THUMB,
-    GAME_HEADER_H, GAME_ITEM_H, GAP, LEFT_W, MARGIN, RIGHTBAR_H, RIGHT_X, SB_W,
-    RightBarLayout, STATUS_H, SUB_H, TITLE_H,
+    est_text_w, list_cols, sb_geom, tile_index_at, SbGeom, CARD_PAD, COVER, FILE_HEADER_H,
+    FILE_ROW_H, FILE_THUMB, GAME_HEADER_H, GAME_ITEM_H, GAP, LEFT_W, MARGIN, RIGHTBAR_H, RIGHT_X,
+    SB_W, RightBarLayout, STATUS_H, SUB_H, TITLE_H,
 };
 use tm_core::view::SORT_OPTIONS;
 
@@ -896,6 +900,59 @@ impl Gfx {
         unsafe {
             rt.PopAxisAlignedClip();
         }
+
+        // 悬停提示（C# tileTip：图块/徽章悬停显示"FLiNG 有新版本 yyyy-MM-dd"；
+        // 任何弹层打开时不显示，等价 C# tooltip 被弹窗遮挡的观感）。
+        let overlays = frame.ctx_menu.is_some()
+            || frame.tb_menu.is_some()
+            || frame.fling.is_some()
+            || frame.modal.is_some()
+            || frame.input.is_some()
+            || frame.progress.is_some()
+            || frame.paths.is_some()
+            || frame.list.is_some();
+        if !overlays {
+            if let Some((mx, my)) = frame.mouse {
+                if mx >= rx / s && mx < (rx + rw) / s && my >= ry / s && my < (ry + rh) / s {
+                    if let Some(i) = tile_index_at(rx / s, rw / s, mx, my, frame.scroll.right, frame.items.len()) {
+                        if let Some(tip) = frame.items[i].tip.as_deref() {
+                            self.draw_tooltip(&rt, tip, frame, s, rx, ry, rw, rh, mx, my);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 深色 tooltip（C# MakeTileTip 555：ColPanel 底 + ColBorder 边框 + ColText 文字；
+    /// 位置近似系统气泡：光标右下偏移，越界时翻转到左/上）。
+    fn draw_tooltip(
+        &self,
+        rt: &ID2D1RenderTarget,
+        tip: &str,
+        frame: &FrameSnapshot,
+        s: f32,
+        rx: f32,
+        ry: f32,
+        rw: f32,
+        rh: f32,
+        mx: f32,
+        my: f32,
+    ) {
+        let pal = &frame.palette;
+        let w = est_text_w(tip, 12.0) + 16.0;
+        let h = 24.0;
+        let mut x = mx + 12.0;
+        let mut y = my + 16.0;
+        if x + w > rx / s + rw / s {
+            x = mx - w - 6.0;
+        }
+        if y + h > ry / s + rh / s {
+            y = my - h - 6.0;
+        }
+        self.fill_rect(rt, x * s, y * s, w * s, h * s, pal.panel);
+        self.stroke_round(rt, x * s, y * s, w * s, h * s, 2.0 * s, pal.border);
+        self.draw_text(rt, tip, &self.small_fmt, (x + 7.0) * s, (y + 4.0) * s, (w - 12.0) * s, 16.0 * s, pal.text);
     }
 
     /// 文件列表（C# lvFiles 800-873：表头 4 列 + 斑马行 + 选中 accent 竖条 + "新"pill）。
@@ -1240,6 +1297,28 @@ impl Gfx {
             16.0 * s,
             pal.sub_text,
         );
+
+        // "以管理员运行"复选框（C# chkAdmin 666/3891；仅文件列表视图）
+        if let Some(a) = lay.admin_check {
+            let bs = 14.0;
+            let by = a.y + (a.h - bs) / 2.0;
+            let box_bg = if rb.admin { pal.accent } else { pal.input_bg };
+            self.fill_round(rt, a.x * s, by * s, bs * s, bs * s, 3.0 * s, box_bg);
+            self.stroke_round(rt, a.x * s, by * s, bs * s, bs * s, 3.0 * s, pal.btn_border);
+            if rb.admin {
+                self.draw_text_c(rt, "✓", &self.small_fmt, a.x * s, by * s, bs * s, bs * s, Color::rgb(0xFF, 0xFF, 0xFF));
+            }
+            self.draw_text(
+                rt,
+                "以管理员运行",
+                &self.text_fmt,
+                (a.x + bs + 6.0) * s,
+                (a.y + (a.h - 16.0) / 2.0) * s,
+                (a.w - bs - 6.0) * s,
+                16.0 * s,
+                pal.text,
+            );
+        }
 
         // 排序下拉弹层（盖在内容之上）
         if rb.sort_open {

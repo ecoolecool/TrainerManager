@@ -211,15 +211,20 @@ pub enum RightTarget {
     OpenDir,
     SortCombo,
     SortItem(usize),
+    /// "以管理员运行"复选框（C# chkAdmin 666；仅文件列表视图可见）。
+    AdminCheck,
 }
 
-/// 右侧工具栏布局：运行（图块视图隐藏）/ 打开修改器文件夹 / 排序标签+下拉。
+/// 右侧工具栏布局：运行（图块视图隐藏）/ 打开修改器文件夹 / 排序标签+下拉 /
+/// 以管理员运行复选框（图块视图隐藏）。
 pub struct RightBarLayout {
     /// 运行按钮（C# 图块视图隐藏 btnRun，4018 行；None = 不画不命中）。
     pub run: Option<Rect>,
     pub open_dir: Rect,
     pub sort_label: Rect,
     pub sort_combo: Rect,
+    /// "以管理员运行"复选框命中区（C# chkAdmin Location=(408,10)；None = 图块视图）。
+    pub admin_check: Option<Rect>,
     /// 排序下拉展开时的选项矩形（弹层盖在内容之上）。
     pub sort_items: Vec<Rect>,
 }
@@ -241,7 +246,13 @@ impl RightBarLayout {
             .enumerate()
             .map(|(i, _)| Rect::new(sort_combo.x, origin_y + RIGHTBAR_H + i as f32 * 28.0, 120.0, 28.0))
             .collect();
-        RightBarLayout { run, open_dir, sort_label, sort_combo, sort_items }
+        // C# chkAdmin (408,10)：图块视图隐藏（3958），文件列表视图显示（3891）。
+        let admin_check = if tiles {
+            None
+        } else {
+            Some(Rect::new(origin_x + 408.0, origin_y + 10.0, 130.0, 20.0))
+        };
+        RightBarLayout { run, open_dir, sort_label, sort_combo, admin_check, sort_items }
     }
 
     /// 命中测试：先判排序弹层（展开态），再判按钮/下拉本体。
@@ -263,6 +274,11 @@ impl RightBarLayout {
         }
         if self.sort_combo.contains(x, y) {
             return Some(RightTarget::SortCombo);
+        }
+        if let Some(a) = self.admin_check {
+            if a.contains(x, y) {
+                return Some(RightTarget::AdminCheck);
+            }
         }
         None
     }
@@ -882,10 +898,12 @@ mod tests {
     fn rightbar_tiles_vs_list() {
         let tiles = RightBarLayout::compute(true, RIGHT_X, TOOLBAR_H);
         assert!(tiles.run.is_none(), "图块视图隐藏运行按钮");
+        assert!(tiles.admin_check.is_none(), "图块视图隐藏管理员复选框（C# 3958）");
         assert_eq!(tiles.open_dir.x, RIGHT_X + 10.0);
         let list = RightBarLayout::compute(false, RIGHT_X, TOOLBAR_H);
         assert!(list.run.is_some());
         assert_eq!(list.open_dir.x, RIGHT_X + 102.0);
+        assert_eq!(list.admin_check.unwrap().x, RIGHT_X + 408.0);
         // 命中：列表视图运行按钮
         let r = list.run.unwrap();
         assert_eq!(list.hit(r.x + 5.0, r.y + 5.0, false), Some(RightTarget::Run));
@@ -894,6 +912,9 @@ mod tests {
         assert_eq!(list.hit(list.sort_items[2].x + 5.0, list.sort_items[2].y + 5.0, true), Some(RightTarget::SortItem(2)));
         // 弹层展开但点在弹层外：不再命中下拉本体之外的东西（本体仍命中）
         assert_eq!(list.hit(list.open_dir.x + 5.0, list.open_dir.y + 5.0, true), Some(RightTarget::OpenDir));
+        // 管理员复选框命中（C# chkAdmin）
+        let a = list.admin_check.unwrap();
+        assert_eq!(list.hit(a.x + 5.0, a.y + 5.0, false), Some(RightTarget::AdminCheck));
     }
 
     #[test]
