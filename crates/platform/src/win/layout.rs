@@ -488,6 +488,110 @@ pub fn modal_layout(text: &str, yes_no: bool, client_w: f32, client_h: f32) -> M
     ModalLayout { x, y, cw: w, ch, close, btns, text: text_rect, icon }
 }
 
+// ---- 输入对话框（C# FetchCoverManual 2055：FixedDialog 400×150） ----
+// 偏差（记入提交信息）：C# 是系统标题栏的独立小窗，这里实现为主窗口内
+// overlay（自绘 32px 标题栏，与 DarkMsg/ProgressForm 同一套外观）。
+// C# 控件坐标是纯客户区坐标；overlay 版整体下移 MODAL_TITLE_H。
+
+/// 输入框宽（C# ClientSize.Width = 400）。
+pub const INPUT_W: f32 = 400.0;
+/// 正文高（C# ClientSize.Height = 150，不含标题栏）。
+pub const INPUT_H: f32 = 150.0;
+/// 文本框宽（C# txt 368×24）。
+pub const INPUT_TXT_W: f32 = 368.0;
+pub const INPUT_TXT_H: f32 = 24.0;
+/// 按钮尺寸（C# 74×28）。
+pub const INPUT_BTN_W: f32 = 74.0;
+pub const INPUT_BTN_H: f32 = 28.0;
+/// 正文文字（C# lblTitle 9.75pt Bold / lblHint 同字号）。
+pub const INPUT_FONT: f32 = 13.0;
+
+/// 输入框几何：close = ✕；txt = 文本框；btn_ok = "获取"；btn_cancel = "取消"；
+/// title/hint = 两行文字占区。
+pub struct InputLayout {
+    pub x: f32,
+    pub y: f32,
+    pub cw: f32,
+    pub ch: f32,
+    pub close: Rect,
+    pub title: Rect,
+    pub hint: Rect,
+    pub txt: Rect,
+    pub btn_ok: Rect,
+    pub btn_cancel: Rect,
+}
+
+/// 输入框布局：固定 400×182（32 标题 + 150 正文），居中。
+/// C# 坐标：lblTitle(16,14)、lblHint(16,46)、txt(16,72,368×24)、
+/// btnOk(224,110,74×28)、btnNo(310,110,74×28)。
+pub fn input_layout(client_w: f32, client_h: f32) -> InputLayout {
+    let cw = INPUT_W;
+    let ch = MODAL_TITLE_H + INPUT_H;
+    let x = ((client_w - cw) / 2.0).max(0.0);
+    let y = ((client_h - ch) / 2.0).max(0.0);
+    InputLayout {
+        x,
+        y,
+        cw,
+        ch,
+        close: Rect::new(x + cw - 36.0, y + 4.0, 30.0, 24.0),
+        title: Rect::new(x + 16.0, y + MODAL_TITLE_H + 14.0, cw - 32.0, 18.0),
+        hint: Rect::new(x + 16.0, y + MODAL_TITLE_H + 46.0, cw - 32.0, 18.0),
+        txt: Rect::new(x + 16.0, y + MODAL_TITLE_H + 72.0, INPUT_TXT_W, INPUT_TXT_H),
+        btn_ok: Rect::new(x + 224.0, y + MODAL_TITLE_H + 110.0, INPUT_BTN_W, INPUT_BTN_H),
+        btn_cancel: Rect::new(x + 310.0, y + MODAL_TITLE_H + 110.0, INPUT_BTN_W, INPUT_BTN_H),
+    }
+}
+
+// ---- 进度对话框（C# ProgressForm 4643：无边框 420×140） ----
+// 偏差（记入提交信息）：C# 是 CenterParent 无边框独立窗；这里为主窗口内
+// overlay。C# 结构 = 标题栏(Dock Top 32) + body Panel(Dock Fill 420×108)，
+// 控件在 body 内坐标 (16,22)/(16,48)/(330,76) → 窗口坐标 +32。
+
+/// 进度框宽（C# ClientSize.Width = 420）。
+pub const PROG_W: f32 = 420.0;
+/// 正文高（C# ClientSize.Height = 140，含 body 108）。
+pub const PROG_H: f32 = 140.0;
+/// 进度条高（C# DarkProgressBar Height = 12）。
+pub const PROG_BAR_H: f32 = 12.0;
+/// 取消按钮（C# 74×26）。
+pub const PROG_BTN_W: f32 = 74.0;
+pub const PROG_BTN_H: f32 = 26.0;
+
+/// 进度框几何：close = ✕（= Canceled）；label = 状态行；bar = 进度条；
+/// btn_cancel = "取消"。
+pub struct ProgressLayout {
+    pub x: f32,
+    pub y: f32,
+    pub cw: f32,
+    pub ch: f32,
+    pub close: Rect,
+    pub label: Rect,
+    pub bar: Rect,
+    pub btn_cancel: Rect,
+}
+
+/// 进度框布局：固定 420×172（32 标题 + 140 正文），居中。
+pub fn progress_layout(client_w: f32, client_h: f32) -> ProgressLayout {
+    let cw = PROG_W;
+    let ch = MODAL_TITLE_H + PROG_H;
+    let x = ((client_w - cw) / 2.0).max(0.0);
+    let y = ((client_h - ch) / 2.0).max(0.0);
+    ProgressLayout {
+        x,
+        y,
+        cw,
+        ch,
+        close: Rect::new(x + cw - 36.0, y + 4.0, 30.0, 24.0),
+        // C# body(16,22,388×22) → 窗口 (16,54)
+        label: Rect::new(x + 16.0, y + MODAL_TITLE_H + 22.0, cw - 32.0, 22.0),
+        // C# body(16,48,388×12) → 窗口 (16,80)
+        bar: Rect::new(x + 16.0, y + MODAL_TITLE_H + 48.0, cw - 32.0, PROG_BAR_H),
+        // C# body(330,76,74×26) → 窗口 (330,108)
+        btn_cancel: Rect::new(x + 330.0, y + MODAL_TITLE_H + 76.0, PROG_BTN_W, PROG_BTN_H),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -713,5 +817,42 @@ mod tests {
         let long = "很长的错误消息".repeat(30);
         let lay3 = modal_layout(&long, false, 1084.0, 721.0);
         assert!(lay3.ch > lay.ch, "多行文本更高");
+    }
+
+    #[test]
+    fn input_layout_geometry() {
+        let lay = input_layout(1084.0, 721.0);
+        assert!((lay.cw - 400.0).abs() < 0.01);
+        assert!((lay.ch - 182.0).abs() < 0.01, "32 标题 + 150 正文");
+        // 居中
+        assert!(((lay.x + lay.cw / 2.0) - 542.0).abs() < 0.5);
+        assert!(((lay.y + lay.ch / 2.0) - 360.5).abs() < 0.5);
+        // C# 控件坐标 + 32 标题偏移：title(16,46) hint(16,78) txt(16,104,368×24)
+        assert!((lay.title.y - (lay.y + 46.0)).abs() < 0.01);
+        assert!((lay.hint.y - (lay.y + 78.0)).abs() < 0.01);
+        assert!((lay.txt.y - (lay.y + 104.0)).abs() < 0.01);
+        assert!((lay.txt.w - 368.0).abs() < 0.01 && (lay.txt.h - 24.0).abs() < 0.01);
+        // 按钮：获取(224,142) 取消(310,142) 74×28，都在框内
+        assert!((lay.btn_ok.y - (lay.y + 142.0)).abs() < 0.01);
+        assert!((lay.btn_cancel.x - (lay.btn_ok.x + 86.0)).abs() < 0.01);
+        assert!(lay.btn_cancel.x + lay.btn_cancel.w < lay.x + lay.cw);
+        // 关闭钮右上
+        assert!((lay.close.x - (lay.x + lay.cw - 36.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn progress_layout_geometry() {
+        let lay = progress_layout(1084.0, 721.0);
+        assert!((lay.cw - 420.0).abs() < 0.01);
+        assert!((lay.ch - 172.0).abs() < 0.01, "32 标题 + 140 正文");
+        assert!(((lay.x + lay.cw / 2.0) - 542.0).abs() < 0.5);
+        assert!(((lay.y + lay.ch / 2.0) - 360.5).abs() < 0.5);
+        // C# body(16,22/48/76) + 32 → label(16,54) bar(16,80,388×12) btn(330,108,74×26)
+        assert!((lay.label.y - (lay.y + 54.0)).abs() < 0.01);
+        assert!((lay.bar.y - (lay.y + 80.0)).abs() < 0.01);
+        assert!((lay.bar.w - 388.0).abs() < 0.01 && (lay.bar.h - 12.0).abs() < 0.01);
+        assert!((lay.btn_cancel.y - (lay.y + 108.0)).abs() < 0.01);
+        assert!(lay.btn_cancel.bottom() < lay.y + lay.ch, "取消钮不出框");
+        assert!((lay.close.x - (lay.x + lay.cw - 36.0)).abs() < 0.01);
     }
 }

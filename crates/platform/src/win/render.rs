@@ -12,7 +12,7 @@ use tm_core::model::BadgeKind;
 use crate::cover;
 use crate::device::{Action, GfxMonitor};
 use crate::theme::{Color, Palette};
-use crate::win::toolbar::{ToolbarLayout, DATE_OPTIONS, TOOLBAR_H};
+use crate::win::toolbar::{Rect, ToolbarLayout, DATE_OPTIONS, TOOLBAR_H};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -138,6 +138,34 @@ pub struct ModalFrame {
     pub warn: bool,
 }
 
+/// 输入对话框一帧快照（C# FetchCoverManual 2055；窗口内 overlay 实现）。
+#[derive(Clone)]
+pub struct InputFrame {
+    /// 标题栏文字（C# dlg.Text = "手动获取封面"）。
+    pub caption: String,
+    /// 正文粗体标题行（为“…”获取封面）。
+    pub title: String,
+    /// 提示行（输入在 Steam 商店能搜到的游戏名称…）。
+    pub hint: String,
+    /// 当前文本。
+    pub text: String,
+    /// 插入符位置（字符下标）。
+    pub caret: usize,
+    /// 插入符是否显示（闪烁；app 侧定时翻转）。
+    pub caret_on: bool,
+}
+
+/// 进度对话框一帧快照（C# ProgressForm 4643；窗口内 overlay 实现）。
+#[derive(Clone)]
+pub struct ProgressFrame {
+    /// 标题栏文字（C# AddTitleBar title，如"正在从 Steam 获取封面..."）。
+    pub title: String,
+    /// 状态行（C# lblItem 文本；空 = 尚无 Report）。
+    pub text: String,
+    pub done: usize,
+    pub total: usize,
+}
+
 /// 一帧不可变快照：主线程泵消息，渲染只读快照（契约 §4 线程模型）。
 #[derive(Clone)]
 pub struct FrameSnapshot {
@@ -163,6 +191,10 @@ pub struct FrameSnapshot {
     pub ctx_menu: Option<CtxMenuFrame>,
     /// DarkMsg 模态框（None = 不画；最顶层，期间其余输入被 app 忽略）。
     pub modal: Option<ModalFrame>,
+    /// 输入对话框（None = 不画；期间其余输入被 app 忽略，仅本框可交互）。
+    pub input: Option<InputFrame>,
+    /// 进度对话框（None = 不画；期间仅"取消"/✕ 可点，C# ShowDialog 语义）。
+    pub progress: Option<ProgressFrame>,
 }
 
 #[derive(Debug)]
@@ -554,6 +586,14 @@ impl Gfx {
             // DarkMsg 模态框（最顶层；C# DarkMsgForm）
             if let Some(md) = &frame.modal {
                 self.draw_modal(&rt, md, s, client_w / s, client_h / s, frame.mouse);
+            }
+            // 输入对话框（C# FetchCoverManual；与模态互斥，app 保证）
+            if let Some(f) = &frame.input {
+                self.draw_input(&rt, f, s, client_w / s, client_h / s, frame.mouse);
+            }
+            // 进度对话框（C# ProgressForm）
+            if let Some(f) = &frame.progress {
+                self.draw_progress(&rt, f, s, client_w / s, client_h / s, frame.mouse);
             }
 
             hr = rt.EndDraw(None, None);
@@ -1518,5 +1558,176 @@ impl Gfx {
             self.stroke_round(rt, b.x * s, b.y * s, b.w * s, b.h * s, 4.0 * s, bd);
             self.draw_text_c(rt, labels[i], &self.center_fmt, b.x * s, (b.y + 7.0) * s, b.w * s, 16.0 * s, fg);
         }
+    }
+
+    // ---- 共用 overlay 外壳：底 + 边框 + 标题栏 + ✕（DarkWin.AddTitleBar 等价） ----
+
+    fn draw_overlay_chrome(
+        &self,
+        rt: &ID2D1RenderTarget,
+        caption: &str,
+        x: f32,
+        y: f32,
+        cw: f32,
+        ch: f32,
+        close: Rect,
+        s: f32,
+        mouse: Option<(f32, f32)>,
+    ) {
+        use crate::win::layout::MODAL_TITLE_H;
+        let pal = self.frame.palette;
+        self.fill_rect(rt, x * s, y * s, cw * s, ch * s, pal.bg);
+        self.fill_rect(rt, x * s, y * s, cw * s, s, pal.border);
+        self.fill_rect(rt, x * s, (y + ch - 1.0) * s, cw * s, s, pal.border);
+        self.fill_rect(rt, x * s, y * s, s, ch * s, pal.border);
+        self.fill_rect(rt, (x + cw - 1.0) * s, y * s, s, ch * s, pal.border);
+        // 标题栏（C# AddTitleBar：高 32、固定 #17171C、9.5pt）
+        self.fill_rect(rt, x * s, y * s, cw * s, MODAL_TITLE_H * s, Color(0x17, 0x17, 0x1C));
+        self.draw_text(
+            rt,
+            caption,
+            &self.text_fmt,
+            (x + 10.0) * s,
+            (y + 8.0) * s,
+            (cw - 56.0) * s,
+            16.0 * s,
+            pal.text,
+        );
+        if hovered(mouse, close.x, close.y, close.w, close.h) {
+            self.fill_round(rt, close.x * s, close.y * s, close.w * s, close.h * s, 3.0 * s, pal.hover_bg);
+        }
+        self.draw_text_c(rt, "✕", &self.center_fmt, close.x * s, (close.y + 4.0) * s, close.w * s, 16.0 * s, pal.text);
+    }
+
+    /// 次级按钮（C# FlatStyle.Flat：ColBtnBg + ColBtnBorder + ColText，悬停 ColBtnHover）。
+    fn draw_plain_btn(
+        &self,
+        rt: &ID2D1RenderTarget,
+        label: &str,
+        r: Rect,
+        s: f32,
+        mouse: Option<(f32, f32)>,
+    ) {
+        let pal = self.frame.palette;
+        let bg = if hovered(mouse, r.x, r.y, r.w, r.h) {
+            pal.btn_hover
+        } else {
+            pal.btn_bg
+        };
+        self.fill_round(rt, r.x * s, r.y * s, r.w * s, r.h * s, 4.0 * s, bg);
+        self.stroke_round(rt, r.x * s, r.y * s, r.w * s, r.h * s, 4.0 * s, pal.btn_border);
+        let ty = r.y + (r.h - 16.0) / 2.0;
+        self.draw_text_c(rt, label, &self.center_fmt, r.x * s, ty * s, r.w * s, 16.0 * s, pal.text);
+    }
+
+    // ---- 输入对话框（C# FetchCoverManual 2055；窗口内 overlay，几何严格对齐） ----
+
+    fn draw_input(
+        &self,
+        rt: &ID2D1RenderTarget,
+        f: &InputFrame,
+        s: f32,
+        client_w: f32,
+        client_h: f32,
+        mouse: Option<(f32, f32)>,
+    ) {
+        use crate::win::layout::{est_text_w, input_layout, INPUT_FONT};
+        let pal = self.frame.palette;
+        let lay = input_layout(client_w, client_h);
+        self.draw_overlay_chrome(rt, &f.caption, lay.x, lay.y, lay.cw, lay.ch, lay.close, s, mouse);
+        // 粗体标题（C# 9.75pt Bold）
+        self.draw_text(
+            rt,
+            &f.title,
+            &self.bold_fmt,
+            lay.title.x * s,
+            lay.title.y * s,
+            lay.title.w * s,
+            18.0 * s,
+            pal.text,
+        );
+        // 提示行（ColSubText）
+        self.draw_text(
+            rt,
+            &f.hint,
+            &self.body_fmt,
+            lay.hint.x * s,
+            lay.hint.y * s,
+            lay.hint.w * s,
+            18.0 * s,
+            pal.sub_text,
+        );
+        // 文本框（C# TextBox：ColInputBg 底 + FixedSingle 1px 边框，9pt 文字）
+        let t = lay.txt;
+        self.fill_rect(rt, t.x * s, t.y * s, t.w * s, t.h * s, pal.input_bg);
+        self.stroke_round(rt, t.x * s, t.y * s, t.w * s, t.h * s, 0.0, pal.border);
+        let ty = t.y + (t.h - 16.0) / 2.0;
+        self.draw_text(
+            rt,
+            &f.text,
+            &self.body_fmt,
+            (t.x + 3.0) * s,
+            ty * s,
+            (t.w - 6.0) * s,
+            16.0 * s,
+            pal.text,
+        );
+        // 插入符（1px 竖线；闪烁由 app 定时驱动）
+        if f.caret_on {
+            let prefix: String = f.text.chars().take(f.caret).collect();
+            let cx = t.x + 3.0 + est_text_w(&prefix, INPUT_FONT);
+            self.fill_rect(
+                rt,
+                cx * s,
+                (t.y + 4.0) * s,
+                if s > 1.0 { s } else { 1.0 },
+                (t.h - 8.0) * s,
+                pal.text,
+            );
+        }
+        // 按钮：获取 / 取消（都是次级样式）
+        self.draw_plain_btn(rt, "获取", lay.btn_ok, s, mouse);
+        self.draw_plain_btn(rt, "取消", lay.btn_cancel, s, mouse);
+    }
+
+    // ---- 进度对话框（C# ProgressForm 4643；窗口内 overlay，几何严格对齐） ----
+
+    fn draw_progress(
+        &self,
+        rt: &ID2D1RenderTarget,
+        f: &ProgressFrame,
+        s: f32,
+        client_w: f32,
+        client_h: f32,
+        mouse: Option<(f32, f32)>,
+    ) {
+        use crate::win::layout::progress_layout;
+        let pal = self.frame.palette;
+        let lay = progress_layout(client_w, client_h);
+        self.draw_overlay_chrome(rt, &f.title, lay.x, lay.y, lay.cw, lay.ch, lay.close, s, mouse);
+        // 状态行（C# lblItem：ColSubText；尚无 Report 时为空）
+        if !f.text.is_empty() {
+            self.draw_text(
+                rt,
+                &f.text,
+                &self.body_fmt,
+                lay.label.x * s,
+                lay.label.y * s,
+                lay.label.w * s,
+                22.0 * s,
+                pal.sub_text,
+            );
+        }
+        // DarkProgressBar（C# 4411：圆头 ColTrough 槽 + ColAccent 填充，最小宽 = 高）
+        let b = lay.bar;
+        self.fill_round(rt, b.x * s, b.y * s, b.w * s, b.h * s, b.h / 2.0 * s, pal.scroll_trough);
+        let total = f.total.max(1) as f32;
+        let w = b.w * (f.done as f32 / total).min(1.0);
+        if w > 0.0 {
+            let fw = if w > b.h { w } else { b.h };
+            self.fill_round(rt, b.x * s, b.y * s, fw * s, b.h * s, b.h / 2.0 * s, pal.accent);
+        }
+        // 取消（C# btnCancel：只置 Canceled，不关框——✕ 才关；Rust 侧两者都关，偏差记提交信息）
+        self.draw_plain_btn(rt, "取消", lay.btn_cancel, s, mouse);
     }
 }

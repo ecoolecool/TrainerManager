@@ -36,13 +36,14 @@ use tm_platform::cover::decode;
 use tm_platform::theme::Palette;
 use tm_platform::win::detect::{epic_installed_names, steam_installed_appids, system_dark_mode};
 use tm_platform::win::layout::{
-    clamp_scroll, file_index_at, game_index_at, game_list_top, menu_layout, modal_layout, sb_drag,
-    sb_geom, sb_jump, tile_index_at, tiles_geom, RightBarLayout, RightTarget, FILE_HEADER_H,
-    FILE_ROW_H, GAME_ITEM_H, GAP, LEFT_W, MARGIN, RIGHTBAR_H, RIGHT_X, SB_W, STATUS_H,
+    clamp_scroll, file_index_at, game_index_at, game_list_top, input_layout, menu_layout,
+    modal_layout, progress_layout, sb_drag, sb_geom, sb_jump, tile_index_at, tiles_geom,
+    RightBarLayout, RightTarget, FILE_HEADER_H, FILE_ROW_H, GAME_ITEM_H, GAP, LEFT_W, MARGIN,
+    RIGHTBAR_H, RIGHT_X, SB_W, STATUS_H,
 };
 use tm_platform::win::render::{
-    CtxMenuFrame, FileRow, FrameSnapshot, GameItem, LeftFrame, ListFrame, ModalFrame, RightBarFrame,
-    ScrollFrame, TileItem, ToolbarFrame, ViewMode,
+    CtxMenuFrame, FileRow, FrameSnapshot, GameItem, InputFrame, LeftFrame, ListFrame, ModalFrame,
+    ProgressFrame, RightBarFrame, ScrollFrame, TileItem, ToolbarFrame, ViewMode,
 };
 use tm_platform::win::toolbar::{date_idx, ToolbarAction, ToolbarLayout, ToolbarState, TOOLBAR_H};
 use tm_platform::win::window::{run_live, InputEvent};
@@ -189,6 +190,12 @@ struct UiState {
     ctx_menu: Option<(f32, f32)>,
     /// DarkMsg 模态框（None = 不显示；显示期间其余输入被吞，C# ShowDialog 语义）。
     modal: Option<ModalData>,
+    /// 输入对话框（C# FetchCoverManual 2055；窗口内 overlay）。
+    input: Option<InputData>,
+    /// 进度对话框（C# ProgressForm 4643；窗口内 overlay）。
+    progress: Option<ProgressData>,
+    /// 插入符闪烁开关（poll 定时翻转；仅 input 显示时驱动）。
+    caret_on: bool,
     /// 下载进行中（C# WaitCursor 等价：期间忽略全部输入，偏差记入提交信息）。
     busy: bool,
 }
@@ -204,13 +211,46 @@ struct ModalData {
     warn: bool,
 }
 
-/// 右键菜单项（C# AttachGameMenu 1183 顺序的子集：封面/FLiNG 信息/添加新游戏
-/// 延到 v0.5.0 接线，届时按 C# 完整顺序补齐）。(文字, 是否分隔条)。
+/// 输入对话框数据（C# FetchCoverManual；窗口内 overlay 实现，文本编辑态）。
+struct InputData {
+    /// 标题栏文字（C# dlg.Text）。
+    caption: String,
+    /// 粗体标题行（为“…”获取封面）。
+    title: String,
+    /// 提示行。
+    hint: String,
+    /// 文本框内容。
+    text: String,
+    /// 插入符（字符下标；编辑操作全部按 char 索引）。
+    caret: usize,
+    /// 初始全选（C# txt.SelectAll()）：下一个字符整体替换。
+    sel_all: bool,
+}
+
+/// 进度对话框数据（C# ProgressForm；窗口内 overlay 实现）。
+struct ProgressData {
+    /// 标题栏文字（C# "正在从 Steam 获取封面..."）。
+    title: String,
+    /// 状态行（Report 文本；空 = 尚无进度）。
+    text: String,
+    done: usize,
+    total: usize,
+}
+
+/// 右键菜单项（C# AttachGameMenu 1183 顺序；"添加新游戏/查看 FLiNG 信息"整窗
+/// 延到 v0.6.0，届时按 C# 完整顺序补齐）。(文字, 是否分隔条)。
 fn menu_items() -> Vec<(String, bool)> {
-    ["下载最新版修改器", "打开 FLiNG 修改器页面", "打开修改器文件夹", "打开游戏目录"]
-        .iter()
-        .map(|s| (s.to_string(), false))
-        .collect()
+    [
+        "获取 / 更新封面",
+        "手动输入名称获取封面...",
+        "下载最新版修改器",
+        "打开 FLiNG 修改器页面",
+        "打开修改器文件夹",
+        "打开游戏目录",
+    ]
+    .iter()
+    .map(|s| (s.to_string(), false))
+    .collect()
 }
 
 /// C# 3269/1252 共用文案（FLiNG 缓存无链接）。
@@ -223,6 +263,10 @@ enum UiEvent {
     Detected,
     /// 菜单"下载最新版修改器"完成（游戏名 + 结果；成功后 poll 里刷新缓存+重扫）。
     Download(String, Result<updates::DownloadedFile, String>),
+    /// 菜单"获取 / 更新封面"完成（要写入 GameNames 的 (游戏, 中文名) 列表）。
+    CoverBatch(Vec<(String, String)>),
+    /// 菜单"手动输入名称获取封面"完成（游戏名 + 搜索词 + 是否成功）。
+    ManualCover(String, String, bool),
 }
 
 fn main() {
@@ -548,6 +592,9 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
         mouse: None,
         ctx_menu: None,
         modal: None,
+        input: None,
+        progress: None,
+        caret_on: false,
         busy: false,
     }));
     let initial = {
@@ -740,6 +787,55 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                     }
                     changed = true;
                 }
+                UiEvent::CoverBatch(names) => {
+                    // C# miCover → FetchCovers([g], true) 收尾：SaveGameNames +
+                    // coverCache.Clear + ApplyFilter（重扫等价）。无失败弹窗。
+                    st.busy = false;
+                    st.progress = None;
+                    if !names.is_empty() && writable {
+                        if let Some(dir) = &poll_dir {
+                            save_cover_names(dir, &names);
+                        }
+                        for (g, cn) in &names {
+                            if let Some(r) = st.rows.iter_mut().find(|r| &r.game == g) {
+                                r.cn = Some(cn.clone());
+                            }
+                        }
+                        if let Some(dir) = &poll_dir {
+                            rescan_dir = Some(dir.clone());
+                        }
+                    }
+                    changed = true;
+                }
+                UiEvent::ManualCover(game, kw, ok) => {
+                    // C# FetchCoverManual 2151-2164：成功 → SaveGameName +
+                    // SaveManualGame + 重扫；失败 → 警告弹窗。
+                    st.busy = false;
+                    st.progress = None;
+                    if ok {
+                        if writable {
+                            if let Some(dir) = &poll_dir {
+                                save_cover_names(dir, &[(game.clone(), kw.clone())]);
+                                let cdir = covers::covers_dir(dir);
+                                covers::save_manual_game(&covers::manual_games_path(&cdir), &game);
+                            }
+                        }
+                        if let Some(r) = st.rows.iter_mut().find(|r| r.game == game) {
+                            r.cn = Some(kw.clone());
+                        }
+                        if let Some(dir) = &poll_dir {
+                            rescan_dir = Some(dir.clone());
+                        }
+                    } else {
+                        st.modal = Some(ModalData {
+                            caption: "获取封面".to_string(),
+                            text: format!("没有找到“{kw}”的封面。\n可以换个名称（英文或中文）再试一次。"),
+                            yes_no: false,
+                            warn: true,
+                        });
+                    }
+                    changed = true;
+                }
             }
         }
         if let Some(dir) = rescan_dir {
@@ -751,6 +847,11 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
         // 搜索框聚焦时翻转光标相位并持续重绘（闪烁）
         if st.toolbar.focus_search {
             st.toolbar.toggle_caret();
+            changed = true;
+        }
+        // 输入对话框打开时同样驱动插入符闪烁
+        if st.input.is_some() {
+            st.caret_on = !st.caret_on;
             changed = true;
         }
         if changed || st.dirty {
@@ -772,6 +873,8 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
         let mut do_refresh = false;
         let mut do_pick_dir = false;
         let mut do_download: Option<(String, String, PathBuf)> = None;
+        let mut do_fetch_cover: Option<(String, Option<String>)> = None;
+        let mut do_manual_cover: Option<(String, String)> = None;
         {
             let mut st = f5_shared.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = st.modal.clone() {
@@ -790,6 +893,170 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                     InputEvent::Key(vk) if vk == 0x1B || vk == 0x0D => {
                         // Esc = CancelButton、Enter = AcceptButton（C# 4494-4503）
                         st.modal = None;
+                        st.dirty = true;
+                    }
+                    InputEvent::Move { x, y, .. } => {
+                        if st.mouse != Some((x, y)) {
+                            st.mouse = Some((x, y));
+                            st.dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if st.input.is_some() {
+                // 输入对话框（C# ShowDialog 语义：吞掉其余全部输入）。
+                // 偏差（记入提交信息）：点击文本框不移动插入符；不支持选区编辑。
+                match ev {
+                    InputEvent::Key(vk) => {
+                        if let Some(inp) = st.input.as_mut() {
+                            let len = inp.text.chars().count();
+                            match vk {
+                                0x1B => {
+                                    // Esc = CancelButton
+                                    st.input = None;
+                                    st.dirty = true;
+                                }
+                                0x0D => {
+                                    // Enter = AcceptButton（提交逻辑在锁外）
+                                    if let Some(d) = st.input.take() {
+                                        let kw = d.text.trim().to_string();
+                                        st.dirty = true;
+                                        if !kw.is_empty() {
+                                            if let Some(g) = st.sel_game.clone() {
+                                                // C# 2139：关输入框后立即弹 ProgressForm
+                                                st.busy = true;
+                                                st.progress = Some(ProgressData {
+                                                    title: "正在从 Steam 获取封面...".to_string(),
+                                                    text: String::new(),
+                                                    done: 0,
+                                                    total: 1,
+                                                });
+                                                do_manual_cover = Some((g, kw));
+                                            }
+                                        }
+                                    }
+                                }
+                                0x08 => {
+                                    // Backspace：全选时清空，否则删插入符前一字符
+                                    if inp.sel_all {
+                                        inp.text.clear();
+                                        inp.caret = 0;
+                                        inp.sel_all = false;
+                                    } else if inp.caret > 0 {
+                                        let mut chars: Vec<char> = inp.text.chars().collect();
+                                        chars.remove(inp.caret - 1);
+                                        inp.text = chars.into_iter().collect();
+                                        inp.caret -= 1;
+                                    }
+                                    st.dirty = true;
+                                }
+                                0x2E => {
+                                    // Delete：删插入符处字符
+                                    if inp.sel_all {
+                                        inp.text.clear();
+                                        inp.caret = 0;
+                                        inp.sel_all = false;
+                                    } else {
+                                        let mut chars: Vec<char> = inp.text.chars().collect();
+                                        if inp.caret < chars.len() {
+                                            chars.remove(inp.caret);
+                                            inp.text = chars.into_iter().collect();
+                                        }
+                                    }
+                                    st.dirty = true;
+                                }
+                                0x25 => {
+                                    // ←
+                                    inp.sel_all = false;
+                                    inp.caret = inp.caret.saturating_sub(1);
+                                    st.dirty = true;
+                                }
+                                0x27 => {
+                                    // →
+                                    inp.sel_all = false;
+                                    inp.caret = (inp.caret + 1).min(len);
+                                    st.dirty = true;
+                                }
+                                0x24 => {
+                                    // Home
+                                    inp.sel_all = false;
+                                    inp.caret = 0;
+                                    st.dirty = true;
+                                }
+                                0x23 => {
+                                    // End
+                                    inp.sel_all = false;
+                                    inp.caret = len;
+                                    st.dirty = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    InputEvent::Char(c) => {
+                        if let Some(inp) = st.input.as_mut() {
+                            if inp.sel_all {
+                                inp.text.clear();
+                                inp.caret = 0;
+                                inp.sel_all = false;
+                            }
+                            let mut chars: Vec<char> = inp.text.chars().collect();
+                            chars.insert(inp.caret, c);
+                            inp.text = chars.into_iter().collect();
+                            inp.caret += 1;
+                            st.dirty = true;
+                        }
+                    }
+                    InputEvent::Click { x, y, client_w, client_h } => {
+                        let lay = input_layout(client_w, client_h);
+                        if lay.close.contains(x, y) || lay.btn_cancel.contains(x, y) {
+                            st.input = None;
+                            st.dirty = true;
+                        } else if lay.btn_ok.contains(x, y) {
+                            if let Some(d) = st.input.take() {
+                                let kw = d.text.trim().to_string();
+                                st.dirty = true;
+                                if !kw.is_empty() {
+                                    if let Some(g) = st.sel_game.clone() {
+                                        // C# 2139：关输入框后立即弹 ProgressForm
+                                        st.busy = true;
+                                        st.progress = Some(ProgressData {
+                                            title: "正在从 Steam 获取封面...".to_string(),
+                                            text: String::new(),
+                                            done: 0,
+                                            total: 1,
+                                        });
+                                        do_manual_cover = Some((g, kw));
+                                    }
+                                }
+                            }
+                        }
+                        // 其他位置点击：吞掉（C# ShowDialog）
+                    }
+                    InputEvent::Move { x, y, .. } => {
+                        if st.mouse != Some((x, y)) {
+                            st.mouse = Some((x, y));
+                            st.dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if st.progress.is_some() {
+                // 进度对话框（C# ProgressForm ShowDialog：仅 ✕/取消可点）。
+                // 偏差：C# 取消只置 Canceled 不关框（等线程收尾），✕ 才关；
+                // 这里两者都关框 + 解除 busy，工作线程结果到达时照常落盘。
+                match ev {
+                    InputEvent::Click { x, y, client_w, client_h } => {
+                        let lay = progress_layout(client_w, client_h);
+                        if lay.close.contains(x, y) || lay.btn_cancel.contains(x, y) {
+                            st.progress = None;
+                            st.busy = false;
+                            st.dirty = true;
+                        }
+                    }
+                    InputEvent::Key(vk) if vk == 0x1B => {
+                        st.progress = None;
+                        st.busy = false;
                         st.dirty = true;
                     }
                     InputEvent::Move { x, y, .. } => {
@@ -847,8 +1114,53 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                         let lay = menu_layout(&menu_items(), client_w, client_h, mx, my);
                         if let Some(i) = lay.hit(x, y) {
                             match i {
-                                // 0 下载最新版修改器（C# DownloadLatest 3264）
+                                // 0 获取 / 更新封面（C# miCover 1189 → FetchCovers([g], true)）
                                 0 => {
+                                    if let Some(g) = st.sel_game.clone() {
+                                        let cn = st
+                                            .rows
+                                            .iter()
+                                            .find(|r| r.game == g)
+                                            .and_then(|r| r.cn.clone());
+                                        if f5_dir.is_some() {
+                                            st.busy = true;
+                                            st.progress = Some(ProgressData {
+                                                title: "正在从 Steam 获取封面...".to_string(),
+                                                text: String::new(),
+                                                done: 0,
+                                                total: 1,
+                                            });
+                                            do_fetch_cover = Some((g, cn));
+                                        }
+                                        // C# rootPath 恒存在；Rust 未设置目录时不动作（偏差记提交信息）
+                                    }
+                                }
+                                // 1 手动输入名称获取封面...（C# miCoverManual → FetchCoverManual 2055）
+                                1 => {
+                                    if let Some(g) = st.sel_game.clone() {
+                                        let cn = st
+                                            .rows
+                                            .iter()
+                                            .find(|r| r.game == g)
+                                            .and_then(|r| r.cn.clone());
+                                        // C# 2070：cn 有效且 ≠ game → “cn（game）”，否则 “game”
+                                        let disp = match &cn {
+                                            Some(c) if c != &g => format!("{c}（{g}）"),
+                                            _ => g.clone(),
+                                        };
+                                        st.input = Some(InputData {
+                                            caption: "手动获取封面".to_string(),
+                                            title: format!("为“{disp}”获取封面"),
+                                            hint: "输入在 Steam 商店能搜到的游戏名称（英文/中文均可）：".to_string(),
+                                            text: cn.clone().unwrap_or_else(|| g.clone()),
+                                            caret: 0,
+                                            sel_all: true,
+                                        });
+                                        st.dirty = true;
+                                    }
+                                }
+                                // 2 下载最新版修改器（C# DownloadLatest 3264）
+                                2 => {
                                     if let Some(g) = st.sel_game.clone() {
                                         let link = st
                                             .fling
@@ -885,8 +1197,8 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                         }
                                     }
                                 }
-                                // 1 打开 FLiNG 修改器页面（C# 1240-1254：无缓存链接 → 信息弹窗）
-                                1 => {
+                                // 3 打开 FLiNG 修改器页面（C# 1240-1254：无缓存链接 → 信息弹窗）
+                                3 => {
                                     if let Some(g) = st.sel_game.clone() {
                                         let link = st
                                             .fling
@@ -907,8 +1219,8 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                         }
                                     }
                                 }
-                                // 2 打开修改器文件夹（C# 1195-1208：explorer /select 首个文件）
-                                2 => {
+                                // 4 打开修改器文件夹（C# 1195-1208：explorer /select 首个文件）
+                                4 => {
                                     if let Some(g) = st.sel_game.clone() {
                                         if let Some(p) = st
                                             .rows
@@ -924,8 +1236,8 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                         }
                                     }
                                 }
-                                // 3 打开游戏目录（C# 1257-1277：FindGameDir → explorer；找不到 → 信息弹窗）
-                                3 => {
+                                // 5 打开游戏目录（C# 1257-1277：FindGameDir → explorer；找不到 → 信息弹窗）
+                                5 => {
                                     if let Some(g) = st.sel_game.clone() {
                                         let cn = st
                                             .rows
@@ -1189,6 +1501,47 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                     )),
                 };
                 let _ = tx_dl.send(UiEvent::Download(game, res));
+            });
+        }
+        if let Some((game, cn)) = do_fetch_cover {
+            // C# miCover：ProgressForm + 后台线程 FetchCovers（单游戏、强制）。
+            let tx_c = menu_tx.clone();
+            let dir = f5_dir.clone().unwrap_or_default();
+            std::thread::spawn(move || {
+                let names: Vec<(String, String)> = match http::HttpFetcher::new() {
+                    Ok(f) => {
+                        let cdir = covers::covers_dir(&dir);
+                        let mut ids = covers::load_cover_ids(&covers::cover_ids_path(&cdir));
+                        let pairs = [(game.clone(), cn)];
+                        let (_done, _ok, names) = covers::fetch_covers(
+                            &f,
+                            &cdir,
+                            &pairs,
+                            true,
+                            std::mem::take(&mut ids),
+                            &|_d, _g, _ok| {},
+                        );
+                        names
+                    }
+                    Err(_) => Vec::new(),
+                };
+                let _ = tx_c.send(UiEvent::CoverBatch(names));
+            });
+        }
+        if let Some((game, kw)) = do_manual_cover {
+            // C# FetchCoverManual 2141-2150：后台线程 TryFetchSteamCover。
+            let tx_m = menu_tx.clone();
+            let dir = f5_dir.clone().unwrap_or_default();
+            std::thread::spawn(move || {
+                let ok = match http::HttpFetcher::new() {
+                    Ok(f) => {
+                        let cdir = covers::covers_dir(&dir);
+                        let mut ids = covers::load_cover_ids(&covers::cover_ids_path(&cdir));
+                        covers::try_fetch_steam_cover(&f, &cdir, &game, &kw, &mut ids).is_some()
+                    }
+                    Err(_) => false,
+                };
+                let _ = tx_m.send(UiEvent::ManualCover(game, kw, ok));
             });
         }
     };
@@ -1467,6 +1820,15 @@ fn save_game_names(
     if changed {
         let _ = std::fs::write(&path, format!("\u{FEFF}{content}"));
     }
+}
+
+/// 封面获取完成回调：把 (游戏, 中文名) 持久化进 GameNames.txt
+/// （C# SaveGameName/SaveGameNames）。用一次性内存表——save_game_names
+/// 自带读取文件最新内容比对，无需常驻映射。
+fn save_cover_names(root: &Path, names: &[(String, String)]) {
+    let mut mem: BTreeMap<String, String> = BTreeMap::new();
+    let builtin = builtin_cn_map();
+    save_game_names(root, &mut mem, &builtin, names);
 }
 
 /// 排序键（C# 3851-3869 比较器的输入投影）。
@@ -1841,6 +2203,20 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
             text: m.text.clone(),
             yes_no: m.yes_no,
             warn: m.warn,
+        }),
+        input: st.input.as_ref().map(|i| InputFrame {
+            caption: i.caption.clone(),
+            title: i.title.clone(),
+            hint: i.hint.clone(),
+            text: i.text.clone(),
+            caret: i.caret,
+            caret_on: st.caret_on,
+        }),
+        progress: st.progress.as_ref().map(|p| ProgressFrame {
+            title: p.title.clone(),
+            text: p.text.clone(),
+            done: p.done,
+            total: p.total,
         }),
     }
 }

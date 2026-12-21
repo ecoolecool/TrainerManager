@@ -35,7 +35,8 @@ pub fn cover_ids_path(dir: &Path) -> PathBuf {
     dir.join("CoverIds.txt")
 }
 
-fn manual_games_path(dir: &Path) -> PathBuf {
+/// C# `ManualGamesFile`（_covers/ManualGames.txt）；v0.5.0 起手动获取封面登记用。
+pub fn manual_games_path(dir: &Path) -> PathBuf {
     dir.join("ManualGames.txt")
 }
 
