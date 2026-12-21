@@ -1,0 +1,38 @@
+//! Phase 3 骨架可执行体：双视图演示（封面图标墙 + 列表），验证
+//! 窗口/D2D/清单嵌入/设备丢失恢复链路。Phase 4 由 tm-app 取代。
+use tm_platform::theme::Palette;
+use tm_platform::win::render::{FrameSnapshot, TileItem, ViewMode};
+use tm_platform::win::window;
+use tm_core::model::BadgeKind;
+use tm_core::config::Theme;
+
+fn demo_frame(mode: ViewMode) -> FrameSnapshot {
+    let items = vec![
+        TileItem { title: "Hollow Knight".into(), subtitle: Some("Steam".into()), installed: true, badge: Some(BadgeKind::New), cover: None },
+        TileItem { title: "空洞骑士".into(), subtitle: Some("Steam".into()), installed: true, badge: None, cover: None },
+        TileItem { title: "Elden Ring".into(), subtitle: Some("Steam".into()), installed: false, badge: Some(BadgeKind::Upd), cover: None },
+        TileItem { title: "Control".into(), subtitle: Some("Epic".into()), installed: true, badge: None, cover: None },
+        TileItem { title: "Cyberpunk 2077".into(), subtitle: Some("GOG".into()), installed: false, badge: None, cover: None },
+        TileItem { title: "Stardew Valley".into(), subtitle: Some("Steam".into()), installed: true, badge: None, cover: None },
+    ];
+    FrameSnapshot {
+        mode,
+        items,
+        palette: Palette::resolve(Theme::System, true),
+        selected: Some(0),
+        toolbar: None,
+        left: None,
+        rightbar: None,
+        list: None,
+        status: None,
+        scroll: tm_platform::win::render::ScrollFrame::default(),
+        mouse: None,
+    }
+}
+
+fn main() {
+    if let Err(e) = window::run(demo_frame(ViewMode::Tiles), true) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}

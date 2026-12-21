@@ -1,0 +1,1236 @@
+//! D2D + DirectWrite 渲染（契约 §4.3）。
+//! - 所有坐标按设备像素计算（逻辑坐标 × dpi scale），PerMonitorV2 下 200% 不糊。
+//! - 设备丢失：EndDraw 的 HRESULT 交给 `GfxMonitor`，仅重建渲染资源，永不触碰网络。
+//! - 封面位图由 `rt.CreateBitmap` 从 CPU 预乘缓冲上传，缓存键 (标题, 置灰)；
+//!   设备重建后缓存一并作废（位图与旧设备绑定）。
+
+use std::collections::HashMap;
+
+use image::RgbaImage;
+use tm_core::model::BadgeKind;
+
+use crate::cover;
+use crate::device::{Action, GfxMonitor};
+use crate::theme::{Color, Palette};
+use crate::win::toolbar::{ToolbarLayout, DATE_OPTIONS, TOOLBAR_H};
+
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+/// 双视图：封面图标墙 / 训练器文件列表（C# 的 cover-icon view 与 trainer-file-list view）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ViewMode {
+    Tiles,
+    List,
+}
+
+/// 单个条目。cover 为任意尺寸原图，渲染层负责降采样+中心裁剪+置灰+预乘。
+#[derive(Clone)]
+pub struct TileItem {
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub installed: bool,
+    pub badge: Option<BadgeKind>,
+    pub cover: Option<RgbaImage>,
+}
+
+/// 工具栏一帧只读快照（app 的 ToolbarState 投影）。
+#[derive(Clone)]
+pub struct ToolbarFrame {
+    pub query: String,
+    /// 时间下拉当前下标（DATE_OPTIONS）。
+    pub date_idx: usize,
+    /// 时间下拉展开。
+    pub date_open: bool,
+    /// 搜索框聚焦（画光标）。
+    pub focus_search: bool,
+    pub caret_on: bool,
+}
+
+/// 左面板游戏列表项（C# GameListBox owner-draw，ItemHeight=58）。
+#[derive(Clone)]
+pub struct GameItem {
+    /// 英文名（"全部游戏"项为"全部游戏"）。
+    pub title: String,
+    pub cn: Option<String>,
+    pub count: usize,
+    pub installed: bool,
+    /// 首项"全部游戏"：画蓝紫四格图标而非封面。
+    pub is_all: bool,
+    /// 标记 pill（"新增 MM-DD" 绿 / "更新 MM-DD" 橙）：(是否更新, "MM-DD")；None = 无标记。
+    pub mark: Option<(bool, String)>,
+    pub cover: Option<RgbaImage>,
+}
+
+/// 文件列表一行（C# lvFiles Details 行）。
+#[derive(Clone)]
+pub struct FileRow {
+    pub name: String,
+    /// 格式化后的修改时间（yyyy-MM-dd HH:mm）。
+    pub modified: String,
+    /// 格式化后的大小（FormatSize）。
+    pub size: String,
+    pub game: String,
+    /// 同游戏最新修改器 → 名称列右侧绿色"新"pill。
+    pub latest: bool,
+    pub installed: bool,
+    pub cover: Option<RgbaImage>,
+}
+
+/// 滚动偏移（逻辑像素，内容上移量；负值夹取为 0）。
+#[derive(Clone, Copy, Default)]
+pub struct ScrollFrame {
+    pub left: f32,
+    pub right: f32,
+}
+
+/// 左面板一帧快照（None = 不画，如骨架 demo）。
+#[derive(Clone)]
+pub struct LeftFrame {
+    /// "游戏列表 (N)"标题条文字。
+    pub header: String,
+    pub items: Vec<GameItem>,
+    pub selected: Option<usize>,
+}
+
+/// 右侧工具栏一帧快照（运行/打开修改器文件夹/排序下拉）。
+#[derive(Clone)]
+pub struct RightBarFrame {
+    /// 图块视图（决定按钮布局；运行按钮隐藏）。
+    pub tiles: bool,
+    pub sort_idx: usize,
+    pub sort_open: bool,
+}
+
+/// 文件列表一帧快照。
+#[derive(Clone)]
+pub struct ListFrame {
+    pub rows: Vec<FileRow>,
+    pub selected: Option<usize>,
+}
+
+/// 一帧不可变快照：主线程泵消息，渲染只读快照（契约 §4 线程模型）。
+#[derive(Clone)]
+pub struct FrameSnapshot {
+    pub mode: ViewMode,
+    pub items: Vec<TileItem>,
+    pub palette: Palette,
+    pub selected: Option<usize>,
+    /// 顶部工具栏（None = 不画，如 serve 隐藏实例/骨架 demo）。
+    pub toolbar: Option<ToolbarFrame>,
+    /// 左面板游戏列表（None = 全宽单面板，如骨架 demo）。
+    pub left: Option<LeftFrame>,
+    pub rightbar: Option<RightBarFrame>,
+    /// 文件列表（mode = List 时 Some；None = 不画）。
+    pub list: Option<ListFrame>,
+    /// 底部状态栏文字（None = 不画）。
+    pub status: Option<String>,
+    pub scroll: ScrollFrame,
+    /// 鼠标位置（逻辑像素客户端坐标；None = 在窗口外）。悬停高亮用。
+    pub mouse: Option<(f32, f32)>,
+}
+
+#[derive(Debug)]
+pub enum GfxError {
+    /// 初始化失败（工厂/渲染目标创建）。
+    Init(String),
+    /// 连续设备丢失超限，上层应提示退出渲染。
+    Fatal(String),
+}
+
+impl std::fmt::Display for GfxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GfxError::Init(m) => write!(f, "D2D 初始化失败: {m}"),
+            GfxError::Fatal(m) => write!(f, "渲染设备持续丢失: {m}"),
+        }
+    }
+}
+impl std::error::Error for GfxError {}
+
+// ---- 布局常量（逻辑像素） ----
+// 磁贴/区域几何与命中测试共用 win/layout.rs（渲染与点击同一来源，杜绝漂移）。
+use crate::win::layout::{
+    list_cols, CARD_PAD, COVER, FILE_HEADER_H, FILE_ROW_H, FILE_THUMB, GAME_HEADER_H, GAME_ITEM_H, GAP,
+    LEFT_W, MARGIN, RIGHTBAR_H, RIGHT_X, RightBarLayout, STATUS_H, SUB_H, TITLE_H,
+};
+use tm_core::view::SORT_OPTIONS;
+
+const BADGE_W: f32 = 30.0;
+const BADGE_H: f32 = 16.0;
+
+/// 悬停命中测试（逻辑像素坐标；渲染层自算，与 app 输入只传鼠标位置）。
+fn hovered(mouse: Option<(f32, f32)>, x: f32, y: f32, w: f32, h: f32) -> bool {
+    matches!(mouse, Some((mx, my)) if mx >= x && mx < x + w && my >= y && my < y + h)
+}
+
+fn color_f(c: Color) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: c.0 as f32 / 255.0,
+        g: c.1 as f32 / 255.0,
+        b: c.2 as f32 / 255.0,
+        a: 1.0,
+    }
+}
+
+fn rect_f(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+pub struct Gfx {
+    factory: ID2D1Factory,
+    #[allow(dead_code)] // 必须持有：text format 的生命周期依赖它
+    dw: IDWriteFactory,
+    text_fmt: IDWriteTextFormat,
+    small_fmt: IDWriteTextFormat,
+    center_fmt: IDWriteTextFormat,
+    /// 粗体 13px（游戏名/左面板标题条）。
+    bold_fmt: IDWriteTextFormat,
+    /// 粗体 10.5px 居中（pill 徽章文字）。
+    pill_fmt: IDWriteTextFormat,
+    rt: Option<ID2D1HwndRenderTarget>,
+    hwnd: HWND,
+    monitor: GfxMonitor,
+    /// 缓存键 (标题, 置灰, 目标像素)——图块 96 / 左列表 42 / 文件列表 24。
+    covers: HashMap<(String, bool, u32), ID2D1Bitmap>,
+    frame: FrameSnapshot,
+    width: u32,
+    height: u32,
+    scale: f32,
+}
+
+impl Gfx {
+    pub fn new(hwnd: HWND, frame: FrameSnapshot) -> Result<Self, GfxError> {
+        unsafe {
+            let factory: ID2D1Factory = D2D1CreateFactory(
+                D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                None,
+            )
+            .map_err(|e| GfxError::Init(format!("D2D1CreateFactory: {e}")))?;
+            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                .map_err(|e| GfxError::Init(format!("DWriteCreateFactory: {e}")))?;
+            let text_fmt = dw
+                .CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    12.0,
+                    w!("zh-cn"),
+                )
+                .map_err(|e| GfxError::Init(format!("CreateTextFormat: {e}")))?;
+            text_fmt
+                .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)
+                .map_err(|e| GfxError::Init(format!("SetParagraphAlignment: {e}")))?;
+            let small_fmt = dw
+                .CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    10.0,
+                    w!("zh-cn"),
+                )
+                .map_err(|e| GfxError::Init(format!("CreateTextFormat small: {e}")))?;
+            small_fmt
+                .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)
+                .map_err(|e| GfxError::Init(format!("SetParagraphAlignment small: {e}")))?;
+            // 居中版（工具栏按钮/✕ 用）
+            let center_fmt = dw
+                .CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    12.0,
+                    w!("zh-cn"),
+                )
+                .map_err(|e| GfxError::Init(format!("CreateTextFormat center: {e}")))?;
+            center_fmt
+                .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)
+                .map_err(|e| GfxError::Init(format!("SetTextAlignment center: {e}")))?;
+            center_fmt
+                .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)
+                .map_err(|e| GfxError::Init(format!("SetParagraphAlignment center: {e}")))?;
+            // 粗体 13px（C# 9.75pt，游戏名/标题条）
+            let bold_fmt = dw
+                .CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    13.0,
+                    w!("zh-cn"),
+                )
+                .map_err(|e| GfxError::Init(format!("CreateTextFormat bold: {e}")))?;
+            bold_fmt
+                .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)
+                .map_err(|e| GfxError::Init(format!("SetParagraphAlignment bold: {e}")))?;
+            // 粗体 10.5px 居中（pill："新"/"新增 06-12"）
+            let pill_fmt = dw
+                .CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    10.5,
+                    w!("zh-cn"),
+                )
+                .map_err(|e| GfxError::Init(format!("CreateTextFormat pill: {e}")))?;
+            pill_fmt
+                .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)
+                .map_err(|e| GfxError::Init(format!("SetTextAlignment pill: {e}")))?;
+            pill_fmt
+                .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)
+                .map_err(|e| GfxError::Init(format!("SetParagraphAlignment pill: {e}")))?;
+
+            let dpi = GetDpiForWindow(hwnd);
+            let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+            Ok(Gfx {
+                factory,
+                dw,
+                text_fmt,
+                small_fmt,
+                center_fmt,
+                bold_fmt,
+                pill_fmt,
+                rt: None,
+                hwnd,
+                monitor: GfxMonitor::new(),
+                covers: HashMap::new(),
+                frame,
+                width: 0,
+                height: 0,
+                scale,
+            })
+        }
+    }
+
+    /// 更新帧数据并重绘（主线程调用）。
+    pub fn set_frame(&mut self, frame: FrameSnapshot) {
+        self.frame = frame;
+        unsafe {
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    /// 当前 DPI 缩放（逻辑像素 → 设备像素），输入坐标换算用。
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// 设备重建：释放渲染目标与全部封面位图（它们与丢失的设备绑定）。
+    pub fn rebuild(&mut self) {
+        self.rt = None;
+        self.covers.clear();
+        self.monitor.rebuild_done();
+    }
+
+    fn ensure_rt(&mut self, w: u32, h: u32) -> Result<(), GfxError> {
+        if self.rt.is_some() {
+            return Ok(());
+        }
+        let (w, h) = (w.max(1), h.max(1));
+        unsafe {
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 0.0,
+                dpiY: 0.0,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let hw = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd: self.hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            let rt = self
+                .factory
+                .CreateHwndRenderTarget(&props as *const _, &hw as *const _)
+                .map_err(|e| GfxError::Init(format!("CreateHwndRenderTarget: {e}")))?;
+            self.width = w;
+            self.height = h;
+            self.rt = Some(rt);
+            Ok(())
+        }
+    }
+
+    /// 渲染一帧。返回 Err 表示需要上层处理（Fatal）；设备丢失会自动重建。
+    pub fn render(&mut self) -> Result<(), GfxError> {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let (w, h) = ((rc.right - rc.left).max(0) as u32, (rc.bottom - rc.top).max(0) as u32);
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        self.ensure_rt(w, h)?;
+        if (w, h) != (self.width, self.height) {
+            unsafe {
+                let size = D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                };
+                self.rt
+                    .as_ref()
+                    .unwrap()
+                    .Resize(&size as *const _)
+                    .map_err(|e| GfxError::Init(format!("Resize: {e}")))?;
+            }
+            self.width = w;
+            self.height = h;
+        }
+
+        let rt = self.rt.as_ref().unwrap().clone();
+        let s = self.scale;
+        let pal = self.frame.palette;
+        let frame = self.frame.clone();
+        let has_bar = frame.toolbar.is_some();
+        let client_w = w as f32;
+        let client_h = h as f32;
+        // 顶部工具栏占一条；有左面板时右侧再让出 rightTop 与状态栏
+        let top = if has_bar { TOOLBAR_H * s } else { 0.0 };
+        let status_top = (client_h - STATUS_H) * s;
+        let has_left = frame.left.is_some();
+        // 右侧内容区（无左面板 = 骨架 demo 全宽）
+        let (rx, ry, rw, rh) = if has_left {
+            let ry = if has_bar { (TOOLBAR_H + RIGHTBAR_H) * s } else { RIGHTBAR_H * s };
+            (RIGHT_X * s, ry, client_w - RIGHT_X * s, status_top - ry)
+        } else {
+            (0.0, top, client_w, status_top - top)
+        };
+        let hr;
+
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&color_f(pal.bg) as *const _));
+
+            // 左面板游戏列表 + 分隔线（C# Splitter 1px ColBorder）
+            if let Some(lf) = &frame.left {
+                self.draw_left(&rt, lf, s, top, client_h);
+                self.fill_rect(&rt, LEFT_W * s, top, 1.0, status_top - top, pal.border);
+            }
+            match frame.mode {
+                ViewMode::Tiles => self.draw_tiles(&rt, &frame, s, rx, ry, rw, rh),
+                ViewMode::List => self.draw_list(&rt, &frame, s, rx, ry, rw, rh),
+            }
+            if let Some(text) = &frame.status {
+                self.draw_status(&rt, text, s, client_h);
+            }
+            // 右侧工具栏（排序弹层盖内容之上，须在内容后画）
+            if let Some(rb) = &frame.rightbar {
+                self.draw_rightbar(&rt, rb, s, client_w);
+            }
+            // 顶部工具栏（时间下拉弹层盖在内容之上）
+            if let Some(tb) = &frame.toolbar {
+                self.draw_toolbar(&rt, tb, s);
+            }
+
+            hr = rt.EndDraw(None, None);
+        }
+
+        // EndDraw 失败 → 设备状态检查（仅重建渲染资源，不动网络）
+        if let Err(e) = hr {
+            let code = e.code().0;
+            match self.monitor.report(code) {
+                Action::RebuildResources => {
+                    self.rebuild();
+                    Ok(())
+                }
+                Action::Abort => Err(GfxError::Fatal(format!("EndDraw: {e}"))),
+                Action::Continue => Ok(()),
+            }
+        } else {
+            Ok(())
+        }
+    }
+
+    // ---- 内部绘制 ----
+
+    fn fill_round(&self, rt: &ID2D1RenderTarget, x: f32, y: f32, w: f32, h: f32, r: f32, c: Color) {
+        unsafe {
+            let brush = rt
+                .CreateSolidColorBrush(&color_f(c) as *const _, None)
+                .expect("CreateSolidColorBrush");
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect_f(x, y, w, h),
+                radiusX: r,
+                radiusY: r,
+            };
+            rt.FillRoundedRectangle(&rr as *const _, &brush);
+        }
+    }
+
+    fn stroke_round(&self, rt: &ID2D1RenderTarget, x: f32, y: f32, w: f32, h: f32, r: f32, c: Color) {
+        unsafe {
+            let brush = rt
+                .CreateSolidColorBrush(&color_f(c) as *const _, None)
+                .expect("CreateSolidColorBrush");
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect_f(x, y, w, h),
+                radiusX: r,
+                radiusY: r,
+            };
+            rt.DrawRoundedRectangle(&rr as *const _, &brush, 1.0, None);
+        }
+    }
+
+    fn draw_text(
+        &self,
+        rt: &ID2D1RenderTarget,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        c: Color,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let u16s: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let brush = rt
+                .CreateSolidColorBrush(&color_f(c) as *const _, None)
+                .expect("CreateSolidColorBrush");
+            rt.DrawText(
+                &u16s,
+                fmt,
+                &rect_f(x, y, w, h) as *const _,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    /// 封面位图（缓存键 = 标题+置灰+目标像素；设备重建后缓存清空）。
+    /// px_logical 为逻辑像素边长：图块 96 / 左列表缩略图 42 / 文件列表缩略图 24。
+    fn cover_bitmap(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        title: &str,
+        cover: Option<&RgbaImage>,
+        gray: bool,
+        px_logical: f32,
+    ) -> Option<ID2D1Bitmap> {
+        let px = (px_logical * self.scale).max(1.0) as u32;
+        let key = (title.to_string(), gray, px);
+        if let Some(b) = self.covers.get(&key) {
+            return Some(b.clone());
+        }
+        let img: RgbaImage = match cover {
+            Some(src) => cover::cover_thumb(src, px, gray),
+            None => cover::placeholder_gradient(px, title),
+        };
+        let prem = cover::to_premultiplied(&img);
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0 * self.scale,
+                dpiY: 96.0 * self.scale,
+            };
+            let b = rt
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: prem.width(),
+                        height: prem.height(),
+                    },
+                    Some(prem.as_ptr() as *const _),
+                    prem.width() * 4,
+                    &props as *const _,
+                )
+                .ok()?;
+            self.covers.insert(key, b.clone());
+            Some(b)
+        }
+    }
+
+    fn draw_badge(&self, rt: &ID2D1RenderTarget, kind: BadgeKind, x: f32, y: f32, pal: &Palette) {
+        self.fill_round(rt, x, y, BADGE_W, BADGE_H, 4.0, pal.badge);
+        let text = match kind {
+            BadgeKind::New => "新",
+            BadgeKind::Upd => "更",
+        };
+        self.draw_text(
+            rt,
+            text,
+            &self.small_fmt,
+            x,
+            y,
+            BADGE_W,
+            BADGE_H,
+            Color::rgb(0xFF, 0xFF, 0xFF),
+        );
+    }
+
+    /// 图块墙（rx/ry/rw/rh = 内容区，逻辑×s 后的设备像素；滚动 = scroll.right）。
+    fn draw_tiles(&mut self, rt: &ID2D1HwndRenderTarget, frame: &FrameSnapshot, s: f32, rx: f32, ry: f32, rw: f32, rh: f32) {
+        let card_w = (COVER + CARD_PAD * 2.0) * s;
+        let card_h = (COVER + CARD_PAD * 2.0 + TITLE_H + SUB_H) * s;
+        let m = MARGIN * s;
+        let g = GAP * s;
+        let cols = (((rw) - 2.0 * m + g) / (card_w + g)).floor().max(1.0) as usize;
+        let scroll = frame.scroll.right * s;
+
+        unsafe {
+            let clip = rect_f(rx, ry, rw, rh);
+            rt.PushAxisAlignedClip(&clip as *const _, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        for (i, item) in frame.items.iter().enumerate() {
+            let row = (i / cols) as f32;
+            let col = (i % cols) as f32;
+            let x = rx + m + col * (card_w + g);
+            let y = ry + m + row * (card_h + g) - scroll;
+            if y + card_h <= ry || y >= ry + rh {
+                continue; // 视口外整卡剔除
+            }
+            let sel = frame.selected == Some(i);
+
+            // 卡片底
+            if sel {
+                self.fill_round(rt, x, y, card_w, card_h, 8.0 * s, frame.palette.card_sel1);
+            } else {
+                self.fill_round(rt, x, y, card_w, card_h, 8.0 * s, frame.palette.card);
+            }
+
+            // 封面（未安装置灰，对应 C# ThumbBitmap + ColorMatrix）
+            let cx = x + CARD_PAD * s;
+            let cy = y + CARD_PAD * s;
+            let cs = COVER * s;
+            if let Some(b) = self.cover_bitmap(rt, &item.title, item.cover.as_ref(), !item.installed, COVER) {
+                self.draw_bmp(rt, &b, cx, cy, cs, cs);
+            }
+            // 未安装：半透明遮罩压暗（C# 置灰之外的额外弱化，alpha 0.35 黑）
+            if !item.installed {
+                unsafe {
+                    let brush = rt
+                        .CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.35 } as *const _, None)
+                        .expect("brush");
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: rect_f(cx, cy, cs, cs),
+                        radiusX: 4.0 * s,
+                        radiusY: 4.0 * s,
+                    };
+                    rt.FillRoundedRectangle(&rr as *const _, &brush);
+                }
+            }
+
+            // 角标
+            if let Some(kind) = item.badge {
+                self.draw_badge(rt, kind, cx + cs - BADGE_W * s, cy, &frame.palette);
+            }
+
+            // 标题 / 副标题
+            let ty = cy + cs + 2.0 * s;
+            self.draw_text(
+                rt,
+                &item.title,
+                &self.text_fmt,
+                cx,
+                ty,
+                cs,
+                TITLE_H * s,
+                if sel { frame.palette.sel_text } else { frame.palette.text },
+            );
+            if let Some(sub) = &item.subtitle {
+                self.draw_text(
+                    rt,
+                    sub,
+                    &self.small_fmt,
+                    cx,
+                    ty + TITLE_H * s,
+                    cs,
+                    SUB_H * s,
+                    if sel { frame.palette.sel_text } else { frame.palette.sub_text },
+                );
+            }
+        }
+        unsafe {
+            rt.PopAxisAlignedClip();
+        }
+    }
+
+    /// 文件列表（C# lvFiles 800-873：表头 4 列 + 斑马行 + 选中 accent 竖条 + "新"pill）。
+    fn draw_list(&mut self, rt: &ID2D1HwndRenderTarget, frame: &FrameSnapshot, s: f32, rx: f32, ry: f32, rw: f32, rh: f32) {
+        let Some(lf) = frame.list.as_ref() else { return };
+        let pal = &frame.palette;
+        let cols = list_cols(rw / s);
+
+        // 表头（ColRowAlt 底 + ColBorder 底线 + ColSubText 文字 x+6）
+        let hh = FILE_HEADER_H * s;
+        self.fill_rect(rt, rx, ry, rw, hh, pal.row_alt);
+        self.fill_rect(rt, rx, ry + hh - 1.0, rw, 1.0, pal.border);
+        let headers = ["名称", "修改时间", "大小", "游戏"];
+        let mut cx = rx;
+        for (i, t) in headers.iter().enumerate() {
+            self.draw_text(
+                rt,
+                t,
+                &self.small_fmt,
+                cx + 6.0 * s,
+                ry + (hh - 14.0 * s) / 2.0,
+                cols.widths[i] * s - 8.0 * s,
+                14.0 * s,
+                pal.sub_text,
+            );
+            cx += cols.widths[i] * s;
+        }
+
+        // 数据行（裁剪 + 视口剔除）
+        let top = ry + hh;
+        unsafe {
+            let clip = rect_f(rx, top, rw, ry + rh - top);
+            rt.PushAxisAlignedClip(&clip as *const _, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        let scroll = frame.scroll.right * s;
+        let row_h = FILE_ROW_H * s;
+        let thumb = FILE_THUMB * s;
+        for (i, row) in lf.rows.iter().enumerate() {
+            let y = top + i as f32 * row_h - scroll;
+            if y + row_h <= top || y >= ry + rh {
+                continue;
+            }
+            let sel = lf.selected == Some(i);
+            // 底色：选中 ColCardSel1；否则斑马（C# Index%2==0 → ColRow）
+            let bg = if sel {
+                pal.card_sel1
+            } else if i % 2 == 0 {
+                pal.row
+            } else {
+                pal.row_alt
+            };
+            self.fill_rect(rt, rx, y, rw, row_h, bg);
+            if sel {
+                self.fill_rect(rt, rx, y, 2.0 * s, row_h, pal.accent);
+            }
+            // 24px 缩略图（未安装置灰）
+            let tx = rx + 4.0 * s;
+            let ty = y + (row_h - thumb) / 2.0;
+            if let Some(b) = self.cover_bitmap(rt, &row.game, row.cover.as_ref(), !row.installed, FILE_THUMB) {
+                self.draw_bmp(rt, &b, tx, ty, thumb, thumb);
+            }
+            let fg = if sel { pal.sel_text } else { pal.row_text };
+            // 名称列（图块右侧让位给"新"pill）
+            let ntx = tx + thumb + 6.0 * s;
+            let ncol_w = cols.widths[0] * s;
+            let avail = ncol_w - (ntx - rx) - 40.0 * s;
+            self.draw_text(
+                rt,
+                &self.truncate(&row.name, avail / s, 12.0),
+                &self.text_fmt,
+                ntx,
+                y + (row_h - 18.0 * s) / 2.0,
+                avail,
+                18.0 * s,
+                fg,
+            );
+            if row.latest {
+                // 绿 pill 26×15 r7（C# 3941-3957）
+                let pw = 26.0 * s;
+                let ph = 15.0 * s;
+                let px = rx + ncol_w - 8.0 * s - pw;
+                let py = y + (row_h - ph) / 2.0;
+                self.fill_round(rt, px, py, pw, ph, 7.0 * s, Color::rgb(0x2F, 0x9E, 0x44));
+                self.draw_text_c(rt, "新", &self.pill_fmt, px, py, pw, ph, Color::rgb(0xFF, 0xFF, 0xFF));
+            }
+            // 修改时间 / 大小 / 游戏
+            let mut cx = rx + ncol_w;
+            for (j, text) in [&row.modified, &row.size, &row.game].iter().enumerate() {
+                let cw = cols.widths[j + 1] * s;
+                self.draw_text(
+                    rt,
+                    &self.truncate(text, cw / s - 12.0, 12.0),
+                    &self.text_fmt,
+                    cx + 6.0 * s,
+                    y + (row_h - 18.0 * s) / 2.0,
+                    cw - 12.0 * s,
+                    18.0 * s,
+                    fg,
+                );
+                cx += cw;
+            }
+        }
+        unsafe {
+            rt.PopAxisAlignedClip();
+        }
+    }
+
+    // ---- 左面板游戏列表（C# GameListBox 4107+，ItemHeight=58 owner-draw） ----
+
+    fn draw_left(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        lf: &LeftFrame,
+        s: f32,
+        top: f32,
+        client_h: f32,
+    ) {
+        let pal = self.frame.palette;
+        let region_b = (client_h - STATUS_H) * s;
+        // 面板底 + 标题条（accent 竖条 + 粗体标题）
+        self.fill_rect(rt, 0.0, top, LEFT_W * s, region_b - top, pal.panel);
+        self.fill_rect(rt, 10.0 * s, top + 10.0 * s, 4.0 * s, 14.0 * s, pal.accent);
+        self.draw_text(
+            rt,
+            &lf.header,
+            &self.bold_fmt,
+            20.0 * s,
+            top + 8.0 * s,
+            LEFT_W * s - 24.0 * s,
+            18.0 * s,
+            pal.text,
+        );
+
+        let list_top = top + GAME_HEADER_H * s;
+        unsafe {
+            let clip = rect_f(0.0, list_top, LEFT_W * s, region_b - list_top);
+            rt.PushAxisAlignedClip(&clip as *const _, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        let scroll = self.frame.scroll.left * s;
+        let item_h = GAME_ITEM_H * s;
+        for (i, item) in lf.items.iter().enumerate() {
+            let y = list_top + i as f32 * item_h - scroll;
+            if y + item_h <= list_top || y >= region_b {
+                continue;
+            }
+            let sel = lf.selected == Some(i);
+            if sel {
+                // 选中：CardSel1→Sel2 渐变近似为 CardSel1 + 左 3px accent
+                self.fill_rect(rt, 0.0, y, LEFT_W * s, item_h, pal.card_sel1);
+                self.fill_rect(rt, 0.0, y, 3.0 * s, item_h, pal.accent);
+            } else {
+                // 悬停高亮（C# GameListBox hoverIndex → ColCardHover；选中项不悬停）
+                let hov = hovered(self.frame.mouse, 0.0, y / s, LEFT_W, GAME_ITEM_H);
+                let bg = if hov { pal.card_hover } else { pal.card };
+                self.fill_rect(rt, 0.0, y, LEFT_W * s, item_h, bg);
+            }
+
+            // 缩略图 42×42（全部游戏 → 蓝紫四格图标；未安装置灰）
+            let tx = 12.0 * s;
+            let ty = y + 8.0 * s;
+            let ts = 42.0 * s;
+            if item.is_all {
+                self.draw_all_games_icon(rt, tx, ty, ts);
+            } else if let Some(b) = self.cover_bitmap(rt, &item.title, item.cover.as_ref(), !item.installed, 42.0) {
+                self.draw_bmp(rt, &b, tx, ty, ts, ts);
+            }
+
+            // 文本区
+            let txx = tx + ts + 8.0 * s;
+            let right_limit = LEFT_W * s - 10.0 * s;
+            let c1 = if sel {
+                pal.sel_text
+            } else if !item.installed {
+                Color::rgb(150, 150, 150)
+            } else {
+                pal.text
+            };
+            let c2 = if sel {
+                pal.sel_text
+            } else if !item.installed {
+                Color::rgb(165, 165, 165)
+            } else {
+                pal.sub_text
+            };
+
+            // 计数（右对齐 subFont）
+            let cnt = format!("({})", item.count);
+            let cnt_w = self.text_width(&cnt, 10.0) * s;
+            self.draw_text(
+                rt,
+                &cnt,
+                &self.small_fmt,
+                right_limit - cnt_w,
+                y + (item_h - 14.0 * s) / 2.0,
+                cnt_w,
+                14.0 * s,
+                c2,
+            );
+
+            // 标记 pill（"新增/更新 MM-DD"，计数左侧）
+            let mut avail = right_limit - cnt_w - txx - 6.0 * s;
+            if let Some((upd, mmdd)) = &item.mark {
+                let label = format!("{} {mmdd}", if *upd { "更新" } else { "新增" });
+                let pw = (self.text_width(&label, 10.5) + 14.0) * s;
+                let ph = 17.0 * s;
+                let px = right_limit - cnt_w - 8.0 * s - pw;
+                let py = y + 9.0 * s;
+                let c = if *upd { Color::rgb(0xE8, 0xA3, 0x3D) } else { Color::rgb(0x2F, 0x9E, 0x44) };
+                self.fill_round(rt, px, py, pw, ph, 8.0 * s, c);
+                self.draw_text_c(rt, &label, &self.pill_fmt, px, py, pw, ph, Color::rgb(0xFF, 0xFF, 0xFF));
+                avail -= pw + 8.0 * s;
+            }
+
+            // 行 1：中文名（无则英文名）粗体；行 2：英文名
+            self.draw_text(
+                rt,
+                &self.truncate(item.cn.as_deref().unwrap_or(&item.title), avail / s, 13.0),
+                &self.bold_fmt,
+                txx,
+                y + 8.0 * s,
+                avail,
+                18.0 * s,
+                c1,
+            );
+            if item.cn.is_some() {
+                self.draw_text(
+                    rt,
+                    &self.truncate(&item.title, avail / s, 10.0),
+                    &self.small_fmt,
+                    txx,
+                    y + 29.0 * s,
+                    avail,
+                    14.0 * s,
+                    c2,
+                );
+            }
+        }
+        unsafe {
+            rt.PopAxisAlignedClip();
+        }
+    }
+
+    /// C# DrawAllGamesIcon 1707：蓝→紫圆角矩形 + 4 个小方块（渐变近似为纯色底）。
+    fn draw_all_games_icon(&self, rt: &ID2D1HwndRenderTarget, x: f32, y: f32, w: f32) {
+        self.fill_round(rt, x, y, w, w, w / 7.0, Color::rgb(0x3B, 0x82, 0xF6));
+        let m = w / 5.0;
+        let gap = (w / 14.0).max(2.0);
+        let cell = (w - 2.0 * m - gap) / 2.0;
+        let cells = [
+            Color::rgb(0xFF, 0xFF, 0xFF),
+            Color::rgb(0xFF, 0xD6, 0x4F),
+            Color::rgb(0x4D, 0xD0, 0xE1),
+            Color::rgb(0xA5, 0xD6, 0xA7),
+        ];
+        let r = (cell / 4.0).max(1.0);
+        for (i, c) in cells.iter().enumerate() {
+            let cx = x + m + (i as f32 % 2.0) * (cell + gap);
+            let cy = y + m + (i as f32 / 2.0) * (cell + gap);
+            self.fill_round(rt, cx, cy, cell, cell, r, *c);
+        }
+    }
+
+    // ---- 右侧工具栏（C# rightTop 741-772） ----
+
+    fn draw_rightbar(&self, rt: &ID2D1HwndRenderTarget, rb: &RightBarFrame, s: f32, client_w: f32) {
+        let pal = self.frame.palette;
+        let lay = RightBarLayout::compute(rb.tiles, RIGHT_X, TOOLBAR_H);
+        let x0 = RIGHT_X * s;
+        let y0 = TOOLBAR_H * s;
+        // 条带底（ColTop1→Top2 渐变取 top1 纯色）+ 底线
+        self.fill_rect(rt, x0, y0, client_w - x0, RIGHTBAR_H * s, pal.top1);
+        self.fill_rect(rt, x0, y0 + RIGHTBAR_H * s - 1.0, client_w - x0, 1.0, pal.border);
+
+        // 运行（accent，图块视图隐藏；悬停 C# primary MouseOver #2B9BFF）
+        if let Some(r) = lay.run {
+            let bg = if hovered(self.frame.mouse, r.x, r.y, r.w, r.h) {
+                Color::rgb(0x2B, 0x9B, 0xFF)
+            } else {
+                pal.accent
+            };
+            self.fill_round(rt, r.x * s, r.y * s, r.w * s, r.h * s, 4.0 * s, bg);
+            self.draw_text_c(rt, "运行", &self.center_fmt, r.x * s, r.y * s, r.w * s, r.h * s, Color::rgb(0xFF, 0xFF, 0xFF));
+        }
+        // 打开修改器文件夹（悬停 ColBtnHover）
+        let r = lay.open_dir;
+        let bg = if hovered(self.frame.mouse, r.x, r.y, r.w, r.h) { pal.btn_hover } else { pal.btn_bg };
+        self.fill_round(rt, r.x * s, r.y * s, r.w * s, r.h * s, 4.0 * s, bg);
+        self.stroke_round(rt, r.x * s, r.y * s, r.w * s, r.h * s, 4.0 * s, pal.btn_border);
+        self.draw_text_c(rt, "打开修改器文件夹", &self.center_fmt, r.x * s, r.y * s, r.w * s, r.h * s, pal.text);
+        // 排序标签 + 下拉
+        self.draw_text(
+            rt,
+            "排序",
+            &self.small_fmt,
+            lay.sort_label.x * s,
+            lay.sort_label.y * s,
+            lay.sort_label.w * s,
+            lay.sort_label.h * s,
+            pal.sub_text,
+        );
+        let c = lay.sort_combo;
+        self.fill_round(rt, c.x * s, c.y * s, c.w * s, c.h * s, 4.0 * s, pal.input_bg);
+        self.stroke_round(rt, c.x * s, c.y * s, c.w * s, c.h * s, 4.0 * s, pal.btn_border);
+        self.draw_text(
+            rt,
+            SORT_OPTIONS[rb.sort_idx.min(SORT_OPTIONS.len() - 1)],
+            &self.small_fmt,
+            (c.x + 8.0) * s,
+            (c.y + (c.h - 16.0) / 2.0) * s,
+            (c.w - 24.0) * s,
+            16.0 * s,
+            pal.text,
+        );
+        self.draw_text(
+            rt,
+            "▾",
+            &self.small_fmt,
+            (c.x + c.w - 18.0) * s,
+            (c.y + (c.h - 16.0) / 2.0) * s,
+            16.0 * s,
+            16.0 * s,
+            pal.sub_text,
+        );
+
+        // 排序下拉弹层（盖在内容之上）
+        if rb.sort_open {
+            for (i, r) in lay.sort_items.iter().enumerate() {
+                // C# DarkCombo：选中 ColHoverBg；非选中悬停同色高亮
+                let hov = hovered(self.frame.mouse, r.x, r.y, r.w, r.h);
+                let bg = if i == rb.sort_idx || hov { pal.card_hover } else { pal.panel };
+                self.fill_round(rt, r.x * s, r.y * s, r.w * s, r.h * s, 2.0 * s, bg);
+                self.draw_text(
+                    rt,
+                    SORT_OPTIONS[i],
+                    &self.small_fmt,
+                    (r.x + 8.0) * s,
+                    (r.y + (r.h - 16.0) / 2.0) * s,
+                    (r.w - 12.0) * s,
+                    16.0 * s,
+                    if i == rb.sort_idx { pal.sel_text } else { pal.text },
+                );
+            }
+            let ir = lay.sort_items[0];
+            let n = lay.sort_items.len() as f32;
+            self.stroke_round(rt, ir.x * s, ir.y * s, ir.w * s, n * ir.h * s, 2.0 * s, pal.btn_border);
+        }
+    }
+
+    // ---- 底部状态栏（C# 884-898：高 28、顶线 ColBorder、文字 x=12 ColSubText） ----
+
+    fn draw_status(&self, rt: &ID2D1HwndRenderTarget, text: &str, s: f32, client_h: f32) {
+        let pal = self.frame.palette;
+        let y = (client_h - STATUS_H) * s;
+        self.fill_rect(rt, 0.0, y, self.width as f32, STATUS_H * s, pal.bg);
+        self.fill_rect(rt, 0.0, y, self.width as f32, 1.0, pal.border);
+        self.draw_text(
+            rt,
+            text,
+            &self.small_fmt,
+            12.0 * s,
+            y + (STATUS_H * s - 14.0 * s) / 2.0,
+            self.width as f32 - 24.0 * s,
+            14.0 * s,
+            pal.sub_text,
+        );
+    }
+
+    // ---- 顶部工具栏（对齐 C# 620-666 控件位置，坐标逻辑像素 × s） ----
+
+    /// 矩形填充（区域底色/分隔线）。
+    fn fill_rect(&self, rt: &ID2D1RenderTarget, x: f32, y: f32, w: f32, h: f32, c: Color) {
+        unsafe {
+            let brush = rt
+                .CreateSolidColorBrush(&color_f(c) as *const _, None)
+                .expect("brush");
+            rt.FillRectangle(&rect_f(x, y, w, h) as *const _, &brush);
+        }
+    }
+
+    /// 位图绘制（封面缩略图统一入口）。
+    fn draw_bmp(&self, rt: &ID2D1HwndRenderTarget, b: &ID2D1Bitmap, x: f32, y: f32, w: f32, h: f32) {
+        unsafe {
+            rt.DrawBitmap(
+                b,
+                Some(&rect_f(x, y, w, h) as *const _),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+    }
+
+    /// 居中绘制（用指定格式：center_fmt 常规 / pill_fmt 粗体）。
+    fn draw_text_c(
+        &self,
+        rt: &ID2D1RenderTarget,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        c: Color,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let u16s: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let brush = rt
+                .CreateSolidColorBrush(&color_f(c) as *const _, None)
+                .expect("brush");
+            rt.DrawText(
+                &u16s,
+                fmt,
+                &rect_f(x, y, w, h) as *const _,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    /// 单行截断：超宽时逐字缩并加"…"（列表列宽有限，D2D 默认会折行）。
+    fn truncate(&self, text: &str, max_w: f32, font_px: f32) -> String {
+        if self.text_width(text, font_px) <= max_w {
+            return text.to_string();
+        }
+        let ell = self.text_width("…", font_px);
+        let mut s: String = text.to_string();
+        while !s.is_empty() && self.text_width(&s, font_px) + ell > max_w {
+            s.pop();
+        }
+        if s.is_empty() {
+            String::new()
+        } else {
+            s.push('…');
+            s
+        }
+    }
+
+    /// 文本像素宽度估算（光标定位用）：CJK 记 1em，ASCII 记 0.55em。
+    /// 免走 IDWriteTextLayout（该版本未导出 GetWidth），光标偏差 < 1px 可接受。
+    fn text_width(&self, text: &str, font_px: f32) -> f32 {
+        text.chars()
+            .map(|c| if (c as u32) < 0x80 { 0.55 * font_px } else { font_px })
+            .sum()
+    }
+
+    fn draw_toolbar(&self, rt: &ID2D1HwndRenderTarget, tb: &ToolbarFrame, s: f32) {
+        let pal = self.frame.palette;
+        let w_dev = self.width as f32;
+        let bar_h = TOOLBAR_H * s;
+        let client_w = w_dev / s;
+        let lay = ToolbarLayout::compute(client_w);
+
+        // 条带底（C# 顶部面板 top1→top2 渐变取 top1 纯色）+ 底边线
+        unsafe {
+            let brush = rt
+                .CreateSolidColorBrush(&color_f(pal.top1) as *const _, None)
+                .expect("brush");
+            rt.FillRectangle(&rect_f(0.0, 0.0, w_dev, bar_h) as *const _, &brush);
+            let brush = rt
+                .CreateSolidColorBrush(&color_f(pal.border) as *const _, None)
+                .expect("brush");
+            rt.FillRectangle(&rect_f(0.0, bar_h - 1.0, w_dev, 1.0) as *const _, &brush);
+        }
+
+        // 标签：搜索(14,18) 时间(248,18)
+        self.draw_text(rt, "搜索", &self.small_fmt, 14.0 * s, (bar_h - 16.0 * s) / 2.0, 34.0 * s, 16.0 * s, pal.sub_text);
+        self.draw_text(rt, "时间", &self.small_fmt, 248.0 * s, (bar_h - 16.0 * s) / 2.0, 34.0 * s, 16.0 * s, pal.sub_text);
+
+        // 搜索框
+        let sb = lay.search_box;
+        self.fill_round(rt, sb.x * s, sb.y * s, sb.w * s, sb.h * s, 4.0 * s, pal.input_bg);
+        self.stroke_round(rt, sb.x * s, sb.y * s, sb.w * s, sb.h * s, 4.0 * s, pal.btn_border);
+        let text_y = (sb.y + (sb.h - 16.0) / 2.0) * s;
+        self.draw_text(rt, &tb.query, &self.small_fmt, (sb.x + 8.0) * s, text_y, (sb.w - 32.0) * s, 16.0 * s, pal.text);
+        // 输入光标（聚焦 + 闪烁相位）
+        if tb.focus_search && tb.caret_on {
+            let tw = self.text_width(&tb.query, 10.0) * s;
+            let cx = (sb.x + 8.0) * s + tw;
+            unsafe {
+                let brush = rt
+                    .CreateSolidColorBrush(&color_f(pal.text) as *const _, None)
+                    .expect("brush");
+                rt.FillRectangle(&rect_f(cx + 1.0, text_y, 1.0, 16.0 * s) as *const _, &brush);
+            }
+        }
+        // ✕ 清除（有内容才显示，C# 630）
+        if !tb.query.is_empty() {
+            let cb = lay.clear_btn;
+            self.draw_text_c(rt, "✕", &self.center_fmt, cb.x * s, cb.y * s, cb.w * s, cb.h * s, pal.sub_text);
+        }
+
+        // 时间下拉
+        let dc = lay.date_combo;
+        self.fill_round(rt, dc.x * s, dc.y * s, dc.w * s, dc.h * s, 4.0 * s, pal.btn_bg);
+        self.stroke_round(rt, dc.x * s, dc.y * s, dc.w * s, dc.h * s, 4.0 * s, pal.btn_border);
+        self.draw_text(
+            rt,
+            DATE_OPTIONS[tb.date_idx.min(DATE_OPTIONS.len() - 1)],
+            &self.small_fmt,
+            (dc.x + 8.0) * s,
+            (dc.y + (dc.h - 16.0) / 2.0) * s,
+            (dc.w - 24.0) * s,
+            16.0 * s,
+            pal.text,
+        );
+        self.draw_text(rt, "▾", &self.small_fmt, (dc.x + dc.w - 18.0) * s, (dc.y + (dc.h - 16.0) / 2.0) * s, 16.0 * s, 16.0 * s, pal.sub_text);
+
+        // 按钮（窄窗口自动隐藏；悬停 ColBtnHover，对齐 C# MouseOverBackColor）
+        if let Some(r) = lay.refresh {
+            let bg = if hovered(self.frame.mouse, r.x, r.y, r.w, r.h) { pal.btn_hover } else { pal.btn_bg };
+            self.fill_round(rt, r.x * s, r.y * s, r.w * s, r.h * s, 4.0 * s, bg);
+            self.stroke_round(rt, r.x * s, r.y * s, r.w * s, r.h * s, 4.0 * s, pal.btn_border);
+            self.draw_text_c(rt, "刷新", &self.center_fmt, r.x * s, r.y * s, r.w * s, r.h * s, pal.text);
+        }
+        if let Some(r) = lay.dir_select {
+            let bg = if hovered(self.frame.mouse, r.x, r.y, r.w, r.h) { pal.btn_hover } else { pal.btn_bg };
+            self.fill_round(rt, r.x * s, r.y * s, r.w * s, r.h * s, 4.0 * s, bg);
+            self.stroke_round(rt, r.x * s, r.y * s, r.w * s, r.h * s, 4.0 * s, pal.btn_border);
+            self.draw_text_c(rt, "目录选择", &self.center_fmt, r.x * s, r.y * s, r.w * s, r.h * s, pal.text);
+        }
+        if let Some(r) = lay.fling {
+            let bg = if hovered(self.frame.mouse, r.x, r.y, r.w, r.h) { pal.btn_hover } else { pal.btn_bg };
+            self.fill_round(rt, r.x * s, r.y * s, r.w * s, r.h * s, 4.0 * s, bg);
+            self.stroke_round(rt, r.x * s, r.y * s, r.w * s, r.h * s, 4.0 * s, pal.btn_border);
+            self.draw_text_c(rt, "FLiNG主页", &self.center_fmt, r.x * s, r.y * s, r.w * s, r.h * s, pal.text);
+        }
+
+        // 时间下拉弹层（盖在内容上）
+        if tb.date_open {
+            for (i, r) in lay.date_items.iter().enumerate() {
+                // C# DarkCombo：选中 ColHoverBg；非选中悬停同色高亮
+                let hov = hovered(self.frame.mouse, r.x, r.y, r.w, r.h);
+                let bg = if i == tb.date_idx || hov { pal.card_hover } else { pal.panel };
+                self.fill_round(rt, r.x * s, r.y * s, r.w * s, r.h * s, 2.0 * s, bg);
+                self.draw_text(
+                    rt,
+                    DATE_OPTIONS[i],
+                    &self.small_fmt,
+                    (r.x + 8.0) * s,
+                    (r.y + (r.h - 16.0) / 2.0) * s,
+                    (r.w - 12.0) * s,
+                    16.0 * s,
+                    if i == tb.date_idx { pal.sel_text } else { pal.text },
+                );
+            }
+            // 弹层整体描边
+            let n = lay.date_items.len() as f32;
+            let ir = lay.date_items[0];
+            self.stroke_round(rt, ir.x * s, ir.y * s, ir.w * s, n * ir.h * s, 2.0 * s, pal.btn_border);
+        }
+    }
+}

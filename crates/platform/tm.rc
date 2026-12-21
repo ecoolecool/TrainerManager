@@ -1,0 +1,2 @@
+// 将 tm.manifest 以 RT_MANIFEST(24) 资源 id=1 嵌入二进制。
+1 24 "tm.manifest"
