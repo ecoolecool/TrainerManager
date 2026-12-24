@@ -65,31 +65,50 @@ pub fn select_in_explorer(path: &str) -> Result<(), String> {
 ///   或等待 Shell 解析，UI 消息泵即被卡死（标题栏出现"未响应"）。
 /// - runas 仍须走 Shell 动词，但 ShellExecuteW 会阻塞到 UAC 同意框出结果，
 ///   故移到工作线程执行；失败消息由该线程用独立消息框提示（UI 不受影响）。
+///
+/// v0.9.5：CreateProcessW 不会像 ShellExecute("open") 那样按 exe 的
+/// requestedExecutionLevel 自动提权——目标要求管理员时直接报
+/// ERROR_ELEVATION_REQUIRED(740/0x800702E4)。检测到该错误码时自动回退
+/// runas 路径（对齐 C# UseShellExecute=true 的自动 UAC 行为）。
 pub fn run_trainer(path: &str, elevate: bool) -> Result<(), String> {
     if elevate {
-        let p = path.to_string();
-        std::thread::spawn(move || {
-            if let Err(e) = exec("runas", &p) {
-                use windows::Win32::UI::WindowsAndMessaging::{
-                    MessageBoxW, MB_ICONWARNING, MB_OK,
-                };
-                let text: Vec<u16> =
-                    format!("无法运行:\r\n{e}").encode_utf16().chain(std::iter::once(0)).collect();
-                let cap: Vec<u16> = "修改器管理器".encode_utf16().chain(std::iter::once(0)).collect();
-                unsafe {
-                    MessageBoxW(
-                        None,
-                        windows::core::PCWSTR(text.as_ptr()),
-                        windows::core::PCWSTR(cap.as_ptr()),
-                        MB_OK | MB_ICONWARNING,
-                    );
-                }
-            }
-        });
-        Ok(())
-    } else {
-        create_process(path)
+        spawn_runas(path);
+        return Ok(());
     }
+    match create_process(path) {
+        Ok(()) => Ok(()),
+        // 740 = ERROR_ELEVATION_REQUIRED：exe 自带 requireAdministrator，
+        // 回退 runas 让 Shell 弹 UAC（与 C# ShellExecute 行为一致）。
+        Err(e) if e.to_lowercase().contains("0x800702e4") || e.contains("(740)") => {
+            spawn_runas(path);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// 经 Shell runas 动词启动（工作线程执行：ShellExecuteW 会阻塞到 UAC 出结果，
+/// 不能占用 UI 线程；失败由该线程弹独立消息框）。
+fn spawn_runas(path: &str) {
+    let p = path.to_string();
+    std::thread::spawn(move || {
+        if let Err(e) = exec("runas", &p) {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                MessageBoxW, MB_ICONWARNING, MB_OK,
+            };
+            let text: Vec<u16> =
+                format!("无法运行:\r\n{e}").encode_utf16().chain(std::iter::once(0)).collect();
+            let cap: Vec<u16> = "修改器管理器".encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                MessageBoxW(
+                    None,
+                    windows::core::PCWSTR(text.as_ptr()),
+                    windows::core::PCWSTR(cap.as_ptr()),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+        }
+    });
 }
 
 /// 直接创建进程启动修改器（不经 Shell，无对话框、无阻塞）。
