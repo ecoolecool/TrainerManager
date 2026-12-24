@@ -1622,14 +1622,6 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                         let lay = paths_layout(client_w, client_h);
                         if lay.close.contains(x, y) || lay.btn_cancel.contains(x, y) {
                             st.paths_dlg = None;
-                        } else if lay.btn_paste.contains(x, y) {
-                            // v0.9.17 粘贴按钮（与 Ctrl+V 同一路径）
-                            if let Some(t) = tm_platform::win::clipboard::get_text() {
-                                if let Some(d) = st.paths_dlg.as_mut() {
-                                    paths_insert_text(d, &t);
-                                    st.dirty = true;
-                                }
-                            }
                         } else if lay.btn_browse.contains(x, y) {
                             // v0.9.17 浏览目录：SHBrowseForFolderW 是模态阻塞调用，
                             // 不能在输入回调里跑 → 置标志，事件处理后（锁外）执行
