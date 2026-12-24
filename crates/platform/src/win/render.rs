@@ -819,10 +819,12 @@ impl Gfx {
             BadgeKind::New => "新",
             BadgeKind::Upd => "更",
         };
+        // v0.9.9 pill_fmt（粗体 10.5、水平+垂直居中）：原 small_fmt 左对齐顶对齐，
+        // "新/更"字贴在徽章左上角，观感不居中。
         self.draw_text(
             rt,
             text,
-            &self.small_fmt,
+            &self.pill_fmt,
             x,
             y,
             BADGE_W * s,
