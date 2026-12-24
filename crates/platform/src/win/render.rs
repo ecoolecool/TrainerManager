@@ -1195,8 +1195,9 @@ impl Gfx {
             };
 
             // 计数（右对齐 subFont）；v0.9.20 "全部游戏"行前缀已安装数
+            // v0.9.21：纯数字 "X/总"，不带汉字前缀
             let cnt = match item.installed_count {
-                Some(inst) => format!("(已装 {inst}/{})", item.count),
+                Some(inst) => format!("({inst}/{})", item.count),
                 None => format!("({})", item.count),
             };
             let cnt_w = self.text_width(&cnt, 10.0) * s;
