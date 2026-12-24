@@ -794,7 +794,8 @@ impl Gfx {
             Some(src) => cover::cover_thumb(src, px, gray),
             None => cover::placeholder_gradient(px, title),
         };
-        let prem = cover::to_premultiplied(&img);
+        // v0.9.22：预乘 + BGRA 内存序（此前直接传 RGBA 字节序，红蓝互换致封面偏暗偏蓝）
+        let prem = cover::to_premul_bgra(&img);
         unsafe {
             let props = D2D1_BITMAP_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {
@@ -807,11 +808,11 @@ impl Gfx {
             let b = rt
                 .CreateBitmap(
                     D2D_SIZE_U {
-                        width: prem.width(),
-                        height: prem.height(),
+                        width: img.width(),
+                        height: img.height(),
                     },
                     Some(prem.as_ptr() as *const _),
-                    prem.width() * 4,
+                    img.width() * 4,
                     &props as *const _,
                 )
                 .ok()?;

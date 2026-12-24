@@ -164,6 +164,21 @@ pub fn to_premultiplied(img: &RgbaImage) -> RgbaImage {
     out
 }
 
+/// v0.9.22：预乘 alpha + 转 BGRA 内存序，供 D2D 以 DXGI_FORMAT_B8G8R8A8_UNORM 上传。
+/// 该格式按"首字节=蓝"读取缓冲；此前直接上传 RGBA 字节序导致红蓝互换，
+/// 封面整体偏暗偏蓝。预乘对三通道对称，BGRA 序下数值不变、仅字节位置调换。
+pub fn to_premul_bgra(img: &RgbaImage) -> Vec<u8> {
+    let mut out = Vec::with_capacity((img.width() * img.height()) as usize * 4);
+    for p in img.pixels() {
+        let a = p[3] as u32;
+        out.push((p[2] as u32 * a / 255) as u8); // B
+        out.push((p[1] as u32 * a / 255) as u8); // G
+        out.push((p[0] as u32 * a / 255) as u8); // R
+        out.push(p[3]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +285,18 @@ mod tests {
         img.put_pixel(0, 0, Rgba([255, 128, 0, 128]));
         let p = to_premultiplied(&img).get_pixel(0, 0).0;
         assert_eq!(p, [128, 64, 0, 128]); // 255*128/255=128, 128*128/255=64
+    }
+
+    #[test]
+    fn premul_bgra_byte_order() {
+        // v0.9.22：D2D B8G8R8A8 缓冲按"首字节=蓝"读取；
+        // 红色不透明像素应上传为 B=0,G=0,R=255,A=255 的内存序
+        let mut img = RgbaImage::new(1, 1);
+        img.put_pixel(0, 0, Rgba([255, 0, 0, 255]));
+        assert_eq!(to_premul_bgra(&img), vec![0, 0, 255, 255]);
+        // 半透明橙 (255,128,0,128)：BGRA 序 + 预乘
+        let mut img = RgbaImage::new(1, 1);
+        img.put_pixel(0, 0, Rgba([255, 128, 0, 128]));
+        assert_eq!(to_premul_bgra(&img), vec![0, 64, 128, 128]);
     }
 }
