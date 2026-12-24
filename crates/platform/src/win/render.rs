@@ -1201,7 +1201,7 @@ impl Gfx {
                 Some(inst) => format!("({inst}/{})", item.count),
                 None => format!("({})", item.count),
             };
-            let cnt_w = self.text_width(&cnt, 10.0) * s;
+            let cnt_w = self.text_width(&cnt, 10.5) * s;
             self.draw_text(
                 rt,
                 &cnt,
@@ -1509,27 +1509,65 @@ impl Gfx {
         }
     }
 
-    /// 单行截断：超宽时逐字缩并加"…"（列表列宽有限，D2D 默认会折行）。
+    /// 单行截断：超宽时缩到最长可容纳前缀并加"…"（列表列宽有限，D2D 默认会折行）。
+    /// v0.9.27：二分查找代替逐字符弹出（测量改为真实宽度后单次成本升高）。
     fn truncate(&self, text: &str, max_w: f32, font_px: f32) -> String {
         if self.text_width(text, font_px) <= max_w {
             return text.to_string();
         }
         let ell = self.text_width("…", font_px);
-        let mut s: String = text.to_string();
-        while !s.is_empty() && self.text_width(&s, font_px) + ell > max_w {
-            s.pop();
+        let n = text.chars().count();
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let prefix: String = text.chars().take(mid).collect();
+            if self.text_width(&prefix, font_px) + ell <= max_w {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
         }
-        if s.is_empty() {
+        if lo == 0 {
             String::new()
         } else {
+            let mut s: String = text.chars().take(lo).collect();
             s.push('…');
             s
         }
     }
 
-    /// 文本像素宽度估算（光标定位用）：CJK 记 1em，ASCII 记 0.55em。
-    /// 免走 IDWriteTextLayout（该版本未导出 GetWidth），光标偏差 < 1px 可接受。
+    /// v0.9.27：改用 IDWriteTextLayout + GetMetrics 真实测量（此前 0.55em 估算
+    /// 使搜索框光标系统性画在文本末尾右侧，视觉上像粘贴内容尾部多了一个空格）。
+    /// 返回 DIP 宽度（与绘制坐标同单位，调用方乘 s 得设备像素）。
     fn text_width(&self, text: &str, font_px: f32) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let u16s: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let fmt = self.dw.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                font_px,
+                w!("zh-cn"),
+            );
+            if let Ok(fmt) = fmt {
+                if let Ok(layout) = self.dw.CreateTextLayout(&u16s, &fmt, 100000.0, 1000.0) {
+                    let mut m = std::mem::zeroed::<DWRITE_TEXT_METRICS>();
+                    if layout.GetMetrics(&mut m).is_ok() {
+                        return m.widthIncludingTrailingWhitespace;
+                    }
+                }
+            }
+        }
+        self.text_width_fallback(text, font_px)
+    }
+
+    /// 兜底估算：CJK 记 1em，ASCII 记 0.55em（测量失败时退化用）。
+    fn text_width_fallback(&self, text: &str, font_px: f32) -> f32 {
         text.chars()
             .map(|c| if (c as u32) < 0x80 { 0.55 * font_px } else { font_px })
             .sum()
@@ -1564,9 +1602,9 @@ impl Gfx {
         self.stroke_round(rt, sb.x * s, sb.y * s, sb.w * s, sb.h * s, 4.0 * s, pal.btn_border);
         let text_y = (sb.y + (sb.h - 16.0) / 2.0) * s;
         self.draw_text(rt, &tb.query, &self.small_fmt, (sb.x + 8.0) * s, text_y, (sb.w - 32.0) * s, 16.0 * s, pal.text);
-        // 输入光标（聚焦 + 闪烁相位）
+        // 输入光标（聚焦 + 闪烁相位）；v0.9.27 字号与 small_fmt(10.5) 对齐
         if tb.focus_search && tb.caret_on {
-            let tw = self.text_width(&tb.query, 10.0) * s;
+            let tw = self.text_width(&tb.query, 10.5) * s;
             let cx = (sb.x + 8.0) * s + tw;
             unsafe {
                 let brush = rt
@@ -1949,7 +1987,7 @@ impl Gfx {
         client_h: f32,
         mouse: Option<(f32, f32)>,
     ) {
-        use crate::win::layout::{est_text_w, input_layout, INPUT_FONT};
+        use crate::win::layout::{input_layout};
         let pal = self.frame.palette;
         let lay = input_layout(client_w, client_h);
         self.draw_overlay_chrome(rt, &f.caption, lay.x, lay.y, lay.cw, lay.ch, lay.close, s, mouse);
@@ -1990,10 +2028,10 @@ impl Gfx {
             16.0 * s,
             pal.text,
         );
-        // 插入符（1px 竖线；闪烁由 app 定时驱动）
+        // 插入符（1px 竖线；闪烁由 app 定时驱动）；v0.9.27 真实测量宽度，字号同 body_fmt(13.5)
         if f.caret_on {
             let prefix: String = f.text.chars().take(f.caret).collect();
-            let cx = t.x + 3.0 + est_text_w(&prefix, INPUT_FONT);
+            let cx = t.x + 3.0 + self.text_width(&prefix, 13.5);
             self.fill_rect(
                 rt,
                 cx * s,
@@ -2060,7 +2098,7 @@ impl Gfx {
         client_h: f32,
         mouse: Option<(f32, f32)>,
     ) {
-        use crate::win::layout::{est_text_w, paths_layout, INPUT_FONT, PATHS_LINE_H};
+        use crate::win::layout::{paths_layout, PATHS_LINE_H};
         let pal = self.frame.palette;
         let lay = paths_layout(client_w, client_h);
         self.draw_overlay_chrome(rt, &f.caption, lay.x, lay.y, lay.cw, lay.ch, lay.close, s, mouse);
@@ -2121,10 +2159,10 @@ impl Gfx {
                 16.0 * s,
                 pal.text,
             );
-            // 插入符（当前行；对话框常聚焦，闪烁相位由 app 驱动）
+            // 插入符（当前行；对话框常聚焦，闪烁相位由 app 驱动）；v0.9.27 真实测量宽度
             if i == f.caret_line && f.caret_on {
                 let prefix: String = line.chars().take(f.caret_col).collect();
-                let cx = t.x + 4.0 + est_text_w(&prefix, INPUT_FONT);
+                let cx = t.x + 4.0 + self.text_width(&prefix, 13.5);
                 self.fill_rect(
                     rt,
                     cx * s,
@@ -2156,7 +2194,7 @@ impl Gfx {
         client_h: f32,
         mouse: Option<(f32, f32)>,
     ) {
-        use crate::win::layout::{est_text_w, fling_layout, INPUT_FONT, FLING_ROW_H};
+        use crate::win::layout::{fling_layout, FLING_ROW_H};
         let pal = self.frame.palette;
         let lay = fling_layout(client_w, client_h);
         self.draw_overlay_chrome(rt, &f.caption, lay.x, lay.y, lay.cw, lay.ch, lay.close, s, mouse);
@@ -2168,10 +2206,10 @@ impl Gfx {
         self.stroke_round(rt, t.x * s, t.y * s, t.w * s, t.h * s, 0.0, pal.border);
         let ty = t.y + (t.h - 16.0) / 2.0;
         self.draw_text(rt, &f.query, &self.body_fmt, (t.x + 3.0) * s, ty * s, (t.w - 6.0) * s, 16.0 * s, pal.text);
-        // 插入符（聚焦且闪烁相位亮时）
+        // 插入符（聚焦且闪烁相位亮时）；v0.9.27 真实测量宽度，字号同 body_fmt(13.5)
         if f.q_focus && f.caret_on {
             let prefix: String = f.query.chars().take(f.caret).collect();
-            let cx = t.x + 3.0 + est_text_w(&prefix, INPUT_FONT);
+            let cx = t.x + 3.0 + self.text_width(&prefix, 13.5);
             self.fill_rect(rt, cx * s, (t.y + 4.0) * s, if s > 1.0 { s } else { 1.0 }, (t.h - 8.0) * s, pal.text);
         }
         // btnQ "搜索" / btnOpen "打开官方页面"（次级样式）
