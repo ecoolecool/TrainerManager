@@ -2,9 +2,9 @@
 //! 严格对齐 v5.33 行为：
 //! - 搜索词 `Trim().ToLowerInvariant()`，对游戏名或修改器文件名做小写子串匹配；
 //! - 时间筛选：文件修改时间 ∈ [from, now+1d]，`from` 由下拉选项决定；
-//! - 游戏顺序：已安装且有 7 天内新标记 → 已安装 → 有未读更新 → 有游戏信息 → 名称
+//! - 游戏顺序：已安装且有 7 天内新标记 → 已安装 → 有未读更新 → 没搜到游戏信息的 → 名称
 //!   （OrdinalIgnoreCase，v5.32 修正：未安装的游戏不置顶；
-//!   v0.9.28 追加：没搜到游戏信息（无封面且无中文名）的沉底）。
+//!   v0.9.29 追加：没搜到游戏信息（无封面且无中文名）的未安装游戏紧跟已安装组之后）。
 use std::cmp::Ordering;
 
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
@@ -165,13 +165,15 @@ pub struct GameOrderInfo<'a> {
     pub has_fresh_mark: bool,
     /// 有未读更新（C# `fa.HasUpdate && !fa.Seen`）。
     pub has_unseen_update: bool,
-    /// 搜到了游戏信息（有封面或有中文名）。v0.9.28：无信息的游戏沉底。
+    /// 搜到了游戏信息（有封面或有中文名）。v0.9.29：无信息的未安装游戏
+    /// 排在已安装之后、其余（有信息的）未安装游戏之前。
     pub has_info: bool,
 }
 
-/// C# 3851-3869 游戏列表排序比较器（v0.9.28 追加第 4 条）：
+/// C# 3851-3869 游戏列表排序比较器（v0.9.28 追加第 4 条，v0.9.29 调整方向）：
 /// 1. 已安装且有新标记的置顶；2. 已安装的靠前；3. 有未读更新的靠前；
-/// 4. 搜到游戏信息的靠前（无封面且无中文名的沉底）；5. 名称（忽略大小写）。
+/// 4. 没搜到游戏信息（无封面且无中文名）的未安装游戏紧跟已安装组之后；
+/// 5. 名称（忽略大小写）。
 pub fn game_order_cmp(a: &GameOrderInfo, b: &GameOrderInfo) -> Ordering {
     let ma = a.has_fresh_mark && a.installed;
     let mb = b.has_fresh_mark && b.installed;
@@ -185,7 +187,7 @@ pub fn game_order_cmp(a: &GameOrderInfo, b: &GameOrderInfo) -> Ordering {
         return if a.has_unseen_update { Ordering::Less } else { Ordering::Greater };
     }
     if a.has_info != b.has_info {
-        return if a.has_info { Ordering::Less } else { Ordering::Greater };
+        return if a.has_info { Ordering::Greater } else { Ordering::Less };
     }
     a.game
         .to_lowercase()
@@ -312,9 +314,9 @@ mod tests {
     }
 
     #[test]
-    fn game_without_info_sinks_to_bottom() {
-        // v0.9.28：没搜到游戏信息（无封面且无中文名）的游戏沉底；
-        // 但"已安装"仍优先于"有信息"（装了的排前面）。
+    fn game_without_info_sits_right_after_installed() {
+        // v0.9.29：没搜到游戏信息（无封面且无中文名）的未安装游戏
+        // 位于已安装游戏之后、有信息的未安装游戏之前；已安装优先规则不变。
         use GameOrderInfo as G;
         let installed_no_info = G { game: "InstalledJunk", installed: true, has_fresh_mark: false, has_unseen_update: false, has_info: false };
         let uninstalled_info = G { game: "Zeta Known", installed: false, has_fresh_mark: false, has_unseen_update: false, has_info: true };
@@ -323,9 +325,9 @@ mod tests {
         v.sort_by(|x, y| game_order_cmp(x, y));
         assert_eq!(
             v.iter().map(|g| g.game).collect::<Vec<_>>(),
-            ["InstalledJunk", "Zeta Known", "GTA6 Vodka"]
+            ["InstalledJunk", "GTA6 Vodka", "Zeta Known"]
         );
-        // 同为未安装时：有未读更新 优先于 有无信息判断
+        // 有未读更新仍然优先于无信息判断
         let upd_no_info = G { game: "upd", installed: false, has_fresh_mark: false, has_unseen_update: true, has_info: false };
         let info_no_upd = G { game: "info", installed: false, has_fresh_mark: false, has_unseen_update: false, has_info: true };
         let mut v2 = vec![&info_no_upd, &upd_no_info];

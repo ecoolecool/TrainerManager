@@ -3474,7 +3474,8 @@ fn order_info<'a>(
             .get(&r.game)
             .map(|f| f.has_update && !f.seen)
             .unwrap_or(false),
-        // v0.9.28：搜到游戏信息 = 有封面或有中文名；都没有的游戏在列表沉底。
+        // v0.9.28/0.9.29：搜到游戏信息 = 有封面或有中文名；都没有的未安装游戏
+        // 紧跟已安装组之后（排在有信息的未安装游戏前面）。
         has_info: r.cover.is_some() || r.cn.is_some(),
     }
 }
