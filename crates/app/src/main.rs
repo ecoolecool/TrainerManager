@@ -46,8 +46,8 @@ use tm_platform::win::layout::{
     clamp_scroll, file_index_at, fling_layout, fling_row_at, game_index_at, game_list_top,
     input_layout, menu_layout, modal_layout, paths_layout, progress_layout, sb_drag, sb_geom,
     sb_jump, tile_index_at, tiles_geom, RightBarLayout, RightTarget, FILE_HEADER_H, FILE_ROW_H,
-    FLING_ROW_H, GAME_ITEM_H, GAP, LEFT_W, MARGIN, PATHS_LINE_H, RIGHTBAR_H, RIGHT_X, SB_W,
-    STATUS_H,
+    FLING_ROW_H, GAME_ITEM_H, GAP, INPUT_FONT, LEFT_W, MARGIN, PATHS_LINE_H, RIGHTBAR_H, RIGHT_X,
+    SB_W, STATUS_H,
 };
 use tm_platform::win::render::{
     CtxMenuFrame, FileRow, FlingFileRow, FlingFrame, FrameSnapshot, GameItem, InputFrame,
@@ -1223,9 +1223,10 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
             st.toolbar.toggle_caret();
             changed = true;
         }
-        // 输入对话框 / FLiNG 搜索框聚焦时驱动插入符闪烁
-        let caret_needed =
-            st.input.is_some() || st.fling_dlg.as_ref().is_some_and(|d| d.q_focus);
+        // 输入对话框 / FLiNG 搜索框 / 安装路径对话框聚焦时驱动插入符闪烁
+        let caret_needed = st.input.is_some()
+            || st.fling_dlg.as_ref().is_some_and(|d| d.q_focus)
+            || st.paths_dlg.is_some();
         if caret_needed {
             st.caret_on = !st.caret_on;
             changed = true;
@@ -1455,7 +1456,7 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                 }
             } else if st.paths_dlg.is_some() {
                 // 安装路径设置（C# ConfigureGamePaths ShowDialog：吞掉其余全部输入）。
-                // 偏差（记入提交信息）：点文本区不移动插入符（C# TextBox 点击定位）；
+                // 偏差（记入提交信息）：
                 // 多行 TextBox 中 Enter = 换行（WinForms AcceptButton 不触发）。
                 match ev {
                     InputEvent::Key(vk) => {
@@ -1562,6 +1563,29 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                         let lay = paths_layout(client_w, client_h);
                         if lay.close.contains(x, y) || lay.btn_cancel.contains(x, y) {
                             st.paths_dlg = None;
+                        } else if lay.txt.contains(x, y) {
+                            // 点击定位插入符（C# TextBox 点击行为，v0.9.15 补齐）
+                            if let Some(d) = st.paths_dlg.as_mut() {
+                                let n_lines = d.lines.len().max(1);
+                                let idx = ((y - lay.txt.y - 2.0 + d.scroll) / PATHS_LINE_H)
+                                    .floor() as usize;
+                                d.caret_line = idx.min(n_lines - 1);
+                                let chars: Vec<char> = d.lines[d.caret_line].chars().collect();
+                                let tx = x - lay.txt.x - 4.0;
+                                let mut col = 0;
+                                while col < chars.len() {
+                                    let probe: String = chars[..col + 1].iter().collect();
+                                    if tm_platform::win::layout::est_text_w(&probe, INPUT_FONT)
+                                        > tx
+                                    {
+                                        break;
+                                    }
+                                    col += 1;
+                                }
+                                d.caret_col = col;
+                                st.caret_on = true;
+                                st.dirty = true;
+                            }
                         } else if lay.btn_ok.contains(x, y) {
                             if let Some(d) = st.paths_dlg.take() {
                                 // C# 3019：WriteAllText + UTF8Encoding(true)（带 BOM）
@@ -2489,6 +2513,7 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                 caret_col: 0,
                 scroll: 0.0,
             });
+            st.caret_on = true; // 打开即见插入符（闪烁相位由 poll 驱动）
             st.dirty = true;
         }
         if do_paths_saved {

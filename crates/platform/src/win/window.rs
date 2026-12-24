@@ -11,6 +11,7 @@ use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, UpdateWindow
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Win32::UI::Input::Ime::{ImmAssociateContext, HIMC};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE,
 };
@@ -86,6 +87,18 @@ const SC_MINIMIZE_LOCAL: u32 = 0xF020;
 const SC_MAXIMIZE_LOCAL: u32 = 0xF030;
 const SC_RESTORE_LOCAL: u32 = 0xF120;
 const SC_CLOSE_LOCAL: u32 = 0xF060;
+// v0.9.15 禁用输入法关联用（本地定义消息号）
+const WM_ACTIVATE_LOCAL: u32 = 0x0006;
+
+/// v0.9.15 断开输入法（IME）与本窗口的关联。中文输入法激活时会把按键
+/// 吞进组字流程（应用只收到 VK_PROCESSKEY=229，没有 WM_CHAR），导致
+/// 路径/搜索框"打字无反应"，个别 IME 还会发出不可见控制字符（如 0x10）
+/// 被当普通字符插入。本应用所有输入框均为 ASCII（路径/英文游戏名），
+/// 禁用 IME 后按键直达 WM_CHAR。系统会在激活时重新关联，故 WM_ACTIVATE
+/// 与创建后各断一次。
+unsafe fn disable_ime(hwnd: HWND) {
+    let _ = ImmAssociateContext(hwnd, HIMC(std::ptr::null_mut()));
+}
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
@@ -285,12 +298,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_CHAR => {
+            // v0.9.15 只转发可打印字符：控制符（<0x20，含 IME 偶发发出的
+            // 0x10 之类）会被文本框当普通字符插入成不可见垃圾；回车/退格
+            // 等编辑键已由 WM_KEYDOWN 分支处理。
             if let Some(ch) = char::from_u32(wp.0 as u32) {
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-                if ptr != 0 {
-                    let st = &mut *(ptr as *mut WinState);
-                    (st.on_input)(InputEvent::Char(ch));
-                    st.push_frame();
+                if ch >= '\x20' {
+                    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+                    if ptr != 0 {
+                        let st = &mut *(ptr as *mut WinState);
+                        (st.on_input)(InputEvent::Char(ch));
+                        st.push_frame();
+                    }
                 }
             }
             LRESULT(0)
@@ -402,6 +420,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             PostQuitMessage(0);
             LRESULT(0)
         }
+        // v0.9.15 激活后断开 IME 关联（系统默认处理会重新挂上中文输入法，
+        // 见 disable_ime 注释）
+        WM_ACTIVATE_LOCAL => {
+            let r = DefWindowProcW(hwnd, msg, wp, lp);
+            if wp.0 != 0 {
+                disable_ime(hwnd);
+            }
+            r
+        }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
@@ -496,6 +523,8 @@ pub fn run_live(
 
         let _ = ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
         let _ = UpdateWindow(hwnd);
+        // v0.9.15 创建后立即断开 IME 关联（窗口未激活时也要保证打字直达）
+        disable_ime(hwnd);
         // v0.9.0 强制重算非客户区：创建期的 WM_NCCALCSIZE 未走自定义判定
         // （实测客户区仍是标准值），FRAMECHANGED 让系统重发一次 → 客户区=整窗
         let _ = SetWindowPos(
