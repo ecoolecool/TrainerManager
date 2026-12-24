@@ -1,6 +1,6 @@
 [package]
 name = "tm-app"
-version = "0.9.29"
+version = "0.9.30"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -9,6 +9,9 @@ description = "修改器管理器主程序（便携版，绿色解压即用）"
 [[bin]]
 name = "TrainerManager"
 path = "src/main.rs"
+
+[build-dependencies]
+embed-resource = "3"
 
 [dependencies]
 tm-core = { path = "../core" }
