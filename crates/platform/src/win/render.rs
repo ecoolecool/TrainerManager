@@ -398,8 +398,9 @@ impl Gfx {
             center_fmt
                 .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)
                 .map_err(|e| GfxError::Init(format!("SetTextAlignment center: {e}")))?;
+            // 垂直也居中（v0.9.1：原 NEAR 顶对齐导致工具栏按钮/✕ 文字偏上）
             center_fmt
-                .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)
+                .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)
                 .map_err(|e| GfxError::Init(format!("SetParagraphAlignment center: {e}")))?;
             // 粗体 13px（C# 9.75pt，游戏名/标题条）
             let bold_fmt = dw
@@ -432,7 +433,7 @@ impl Gfx {
                 .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)
                 .map_err(|e| GfxError::Init(format!("SetTextAlignment pill: {e}")))?;
             pill_fmt
-                .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)
+                .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)
                 .map_err(|e| GfxError::Init(format!("SetParagraphAlignment pill: {e}")))?;
             // 常规 13px（DarkMsg 正文）
             let body_fmt = dw
