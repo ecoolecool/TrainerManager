@@ -56,6 +56,23 @@ struct WinState {
     on_input: Box<dyn FnMut(InputEvent)>,
     /// v0.9.0 工具栏空白拖拽移窗：Some(按下时光标屏幕坐标, 按下时窗口原点)。
     drag: Option<(i32, i32, i32, i32)>,
+    /// v0.9.7 上次"输入驱动推帧"时刻（节流用）。
+    last_push: std::time::Instant,
+}
+
+impl WinState {
+    /// v0.9.7 输入事件后立即取新帧并重绘（节流：最快约 60fps）。
+    /// WM_TIMER 的 200ms poll 只是后台事件的兜底；此前滚轮/点击的可见
+    /// 更新要等下一次 poll，快速滚动时画面滞后 1~2 秒，观感"缓慢卡顿"。
+    fn push_frame(&mut self) {
+        if self.last_push.elapsed() < std::time::Duration::from_millis(16) {
+            return;
+        }
+        self.last_push = std::time::Instant::now();
+        if let Some(frame) = (self.poll)() {
+            self.gfx.set_frame(frame); // set_frame 内部会 InvalidateRect
+        }
+    }
 }
 
 const TIMER_POLL: usize = 1;
@@ -147,7 +164,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 // 捕获鼠标：thumb 拖出窗口边界也能继续收到 Move/Up（C# Capture = true）
                 let _ = SetCapture(hwnd);
-                let _ = InvalidateRect(hwnd, None, false);
+                st.push_frame();
             }
             LRESULT(0)
         }
@@ -161,7 +178,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 st.drag = None;
                 let s = st.gfx.scale();
                 (st.on_input)(InputEvent::Up { x: x / s, y: y / s });
-                let _ = InvalidateRect(hwnd, None, false);
+                st.push_frame();
             }
             LRESULT(0)
         }
@@ -173,13 +190,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let st = &mut *(ptr as *mut WinState);
                 let s = st.gfx.scale();
                 (st.on_input)(InputEvent::DblClick { x: x / s, y: y / s });
+                st.push_frame();
             }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
             if ptr != 0 {
-                // HIWORD(wParam) = WHEEL_DELTA(120)/格；每格滚 40 逻辑像素
+                // HIWORD(wParam) = WHEEL_DELTA(120)/格；v0.9.7 每格滚 80 逻辑像素
+                // （原 40px 不足一行 58px，快速滚动观感"缓慢"）
                 let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
                 let x = (lp.0 as u16) as i16 as f32;
                 let y = ((lp.0 >> 16) as u16) as i16 as f32;
@@ -190,11 +209,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 (st.on_input)(InputEvent::Scroll {
                     x: x / s,
                     y: y / s,
-                    dy: -(delta as f32 / 120.0) * 40.0,
+                    dy: -(delta as f32 / 120.0) * 80.0,
                     client_w: (rc.right - rc.left) as f32 / s,
                     client_h: (rc.bottom - rc.top) as f32 / s,
                 });
-                let _ = InvalidateRect(hwnd, None, false);
+                st.push_frame();
             }
             LRESULT(0)
         }
@@ -237,7 +256,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     client_w: (rc.right - rc.left) as f32 / s,
                     client_h: (rc.bottom - rc.top) as f32 / s,
                 });
-                let _ = InvalidateRect(hwnd, None, false);
+                st.push_frame();
             }
             LRESULT(0)
         }
@@ -246,7 +265,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if ptr != 0 {
                 let st = &mut *(ptr as *mut WinState);
                 (st.on_input)(InputEvent::Leave);
-                let _ = InvalidateRect(hwnd, None, false);
+                st.push_frame();
             }
             LRESULT(0)
         }
@@ -256,7 +275,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if ptr != 0 {
                     let st = &mut *(ptr as *mut WinState);
                     (st.on_input)(InputEvent::Char(ch));
-                    let _ = InvalidateRect(hwnd, None, false);
+                    st.push_frame();
                 }
             }
             LRESULT(0)
@@ -266,7 +285,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if ptr != 0 {
                 let st = &mut *(ptr as *mut WinState);
                 (st.on_input)(InputEvent::Key(wp.0 as u32));
-                let _ = InvalidateRect(hwnd, None, false);
+                st.push_frame();
             }
             LRESULT(0)
         }
@@ -286,7 +305,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     client_w: (rc.right - rc.left) as f32 / s,
                     client_h: (rc.bottom - rc.top) as f32 / s,
                 });
-                let _ = InvalidateRect(hwnd, None, false);
+                st.push_frame();
             }
             LRESULT(0)
         }
@@ -437,6 +456,7 @@ pub fn run_live(
             poll: Box::new(poll),
             on_input: Box::new(on_input),
             drag: None,
+            last_push: std::time::Instant::now(),
         };
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(Box::new(state)) as isize);
 
