@@ -89,8 +89,11 @@ pub struct ScanSnapshot {
     pub steam_installed_ids: HashSet<String>,
     /// Epic manifests / installations.jsonl 得到的 DisplayName+AppName+目录名。
     pub epic_names: Vec<String>,
-    /// GamePaths.txt 登记且存在的自定义安装目录。
+    /// GamePaths.txt 登记且存在的自定义安装目录（根目录本身）。
     pub custom_dirs: Vec<PathBuf>,
+    /// 各登记根目录下的一级子目录名（C# `DetectPlatforms` 2748：
+    /// 第三方游戏按其根目录下的游戏文件夹名打 PC 标记，而非根目录名）。
+    pub pc_dirs: Vec<String>,
 }
 
 #[cfg(test)]

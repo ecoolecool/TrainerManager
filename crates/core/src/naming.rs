@@ -148,6 +148,20 @@ pub fn norm_name(s: &str) -> String {
     sb
 }
 
+/// C# 版本/破解组后缀剥离（`DetectPlatforms` 2754、`FindGameDir` 2920）：
+/// 正则 `[._\-\s]+v\d[\w.\-]*$`（忽略大小写）——目录名末尾的
+/// " v1.2.3" / ".v1.0.3128.1-P2P" 之类整体去掉。无后缀或剥空 → None。
+pub fn strip_version_suffix(name: &str) -> Option<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"(?i)[\._\-\s]+v\d[\w.\-]*$").unwrap());
+    let t = re.replace(name, "").trim().to_string();
+    if t.is_empty() || t == name {
+        None
+    } else {
+        Some(t)
+    }
+}
+
 /// C# `FlingNormalize`：仅保留 [a-z0-9]（比 NormName 更严，不含 CJK）。
 pub fn fling_normalize(s: &str) -> String {
     s.chars()
@@ -232,5 +246,22 @@ mod tests {
         assert_eq!(norm_name("空洞骑士"), "空洞骑士");
         assert_eq!(fling_normalize("Hollow Knight: Silksong"), "hollowknightsilksong");
         assert_eq!(fling_normalize("空洞骑士"), "");
+    }
+
+    #[test]
+    fn strip_version_suffix_cases() {
+        assert_eq!(
+            strip_version_suffix("Heros.Adventure.Road.to.Passion.v1.2.0327b73-P2P"),
+            Some("Heros.Adventure.Road.to.Passion".to_string())
+        );
+        assert_eq!(
+            strip_version_suffix("Legend.of.Mortal.v1.0.3128.1"),
+            Some("Legend.of.Mortal".to_string())
+        );
+        assert_eq!(strip_version_suffix("Dying Light v12"), Some("Dying Light".to_string()));
+        assert_eq!(strip_version_suffix("Path.of.Kung.Fu.v1.0.0.5"), Some("Path.of.Kung.Fu".to_string()));
+        // 无后缀 / 会剥空 → None
+        assert_eq!(strip_version_suffix("Silver Pines"), None);
+        assert_eq!(strip_version_suffix("v1.0"), None);
     }
 }

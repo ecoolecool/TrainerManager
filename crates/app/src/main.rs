@@ -699,6 +699,8 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
             .into_iter()
             .map(PathBuf::from)
             .collect();
+        // C# DetectPlatforms 2748：展开各根目录的一级子目录名（PC 标记匹配用）
+        snap.pc_dirs = tm_platform::win::detect::custom_root_dirs(&snap.custom_dirs);
     }
 
     // 封面目录 = 修改器目录下 _covers（C# rootPath/_covers；`_` 开头不会被扫描器收进）
@@ -1671,6 +1673,9 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                         .into_iter()
                                         .map(PathBuf::from)
                                         .collect();
+                                    st.snap.pc_dirs = tm_platform::win::detect::custom_root_dirs(
+                                        &st.snap.custom_dirs,
+                                    );
                                     do_paths_saved = true;
                                 } else {
                                     st.modal = Some(ModalData {

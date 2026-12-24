@@ -148,6 +148,8 @@ fn build_snap(ctx: &AutoCtx) -> ScanSnapshot {
                 .into_iter()
                 .map(PathBuf::from)
                 .collect();
+            // C# DetectPlatforms 2748：一级子目录名展开（PC 标记匹配用）
+            snap.pc_dirs = tm_platform::win::detect::custom_root_dirs(&snap.custom_dirs);
         }
     }
     snap

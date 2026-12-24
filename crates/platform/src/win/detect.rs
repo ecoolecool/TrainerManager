@@ -599,6 +599,26 @@ pub fn find_game_dir(game: &str, cn: Option<&str>, steam_id: Option<&str>, extra
     None
 }
 
+/// C# `DetectPlatforms` 2748：登记根目录下的一级子目录名集合
+/// （第三方游戏按"根目录下的游戏文件夹名"匹配打 PC 标记）。
+/// 只读一层，不递归；读不了的根目录静默跳过（与 C# try/catch 一致）。
+pub fn custom_root_dirs(roots: &[PathBuf]) -> Vec<String> {
+    let mut out = Vec::new();
+    for root in roots {
+        if let Ok(entries) = fs::read_dir(root) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if let Some(n) = p.file_name() {
+                        out.push(n.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
