@@ -455,6 +455,10 @@ enum UiEvent {
     /// "游戏修改器更新"检查完成（Some = 未取消的结果表，并入缓存 + 完成弹窗；
     /// None = 已取消，仅收尾）。
     CheckDone(Option<BTreeMap<String, FlingInfo>>),
+    /// v0.9.23 "游戏修改器更新"自动下载完成（检查数, 有更新数, 成功数, 失败数,
+    /// 下载成功的游戏名列表）。C# 原版无此阶段——移植增强：检查发现更新后自动
+    /// 下载最新修改器并显示进度（ProgressForm 同款，可取消）。
+    AutoDlDone(usize, usize, usize, usize, Vec<String>),
 }
 
 fn main() {
@@ -1232,6 +1236,12 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                     if let Some(map) = map {
                         let n = map.len();
                         let cnt = map.values().filter(|i| i.has_update).count();
+                        // v0.9.23：先记下本次检查有更新的游戏（map 随后被并入循环消耗）
+                        let upd: Vec<String> = map
+                            .iter()
+                            .filter(|(_, i)| i.has_update)
+                            .map(|(g, _)| g.clone())
+                            .collect();
                         if n > 0 {
                             for (g, mut info) in map {
                                 if let Some(old) = st.fling.get(&g) {
@@ -1248,14 +1258,117 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                 }
                             }
                         }
-                        st.modal = Some(ModalData {
-                            caption: "游戏修改器更新".to_string(),
-                            text: format!("检查完成：{n} 款游戏，其中 {cnt} 款在 FLiNG 上有更新的版本。"),
-                            yes_no: false,
-                            warn: false,
-                            tag: None,
-                        });
+                        // v0.9.23：有更新的游戏 → 自动下载最新修改器（进度框 + 可取消），
+                        // "检查完成"文案并入 AutoDlDone 的完成弹窗，避免连续两框。
+                        let plans: Vec<(String, String, PathBuf)> = if !upd.is_empty() {
+                            upd.iter()
+                                .filter_map(|g| {
+                                    let link = st.fling.get(g)?.link.clone();
+                                    let folder =
+                                        st.rows.iter().find(|r| r.game == *g)?.folder.clone();
+                                    if link.is_empty() || !folder.is_dir() {
+                                        None
+                                    } else {
+                                        Some((g.clone(), link, folder))
+                                    }
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if plans.is_empty() {
+                            st.modal = Some(ModalData {
+                                caption: "游戏修改器更新".to_string(),
+                                text: format!("检查完成：{n} 款游戏，其中 {cnt} 款在 FLiNG 上有更新的版本。"),
+                                yes_no: false,
+                                warn: false,
+                                tag: None,
+                            });
+                        } else {
+                            let total = plans.len();
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            st.busy = true;
+                            st.progress = Some(ProgressData {
+                                title: "正在自动下载更新...".to_string(),
+                                text: String::new(),
+                                done: 0,
+                                total,
+                                cancel: Some(Arc::clone(&cancel)),
+                            });
+                            let tx_ad = dl_tx.clone();
+                            std::thread::spawn(move || {
+                                let mut ok = 0usize;
+                                let mut fail = 0usize;
+                                let mut done = 0usize;
+                                let mut games: Vec<String> = Vec::new();
+                                match http::HttpFetcher::new() {
+                                    Ok(f) => {
+                                        for (game, link, folder) in plans {
+                                            if cancel.load(Ordering::SeqCst) {
+                                                break;
+                                            }
+                                            match updates::download_latest(&f, &link, &folder) {
+                                                Ok(_) => {
+                                                    ok += 1;
+                                                    games.push(game.clone());
+                                                }
+                                                Err(_) => fail += 1,
+                                            }
+                                            done += 1;
+                                            let _ = tx_ad.send(UiEvent::BatchStep(
+                                                done,
+                                                game,
+                                                ok,
+                                                "已下载",
+                                            ));
+                                            std::thread::sleep(std::time::Duration::from_millis(150));
+                                        }
+                                    }
+                                    Err(_) => fail = total,
+                                }
+                                let _ = tx_ad.send(UiEvent::AutoDlDone(n, cnt, ok, fail, games));
+                            });
+                        }
                     }
+                    changed = true;
+                }
+                UiEvent::AutoDlDone(n, cnt, ok, fail, games) => {
+                    // v0.9.23 自动下载收尾：已下载游戏清红胶囊（等价单次下载
+                    // Download 3344-3350 的 has_update=false + 绿"新"标记）+ 落盘
+                    // 缓存 + 重扫把新文件收进列表。
+                    st.busy = false;
+                    st.progress = None;
+                    let today = Local::now().date_naive();
+                    for g in &games {
+                        if let Some(fi) = st.fling.get_mut(g) {
+                            fi.has_update = false;
+                        }
+                        st.marks.insert(g.clone(), (BadgeKind::Upd, today));
+                    }
+                    if let Some(dir) = &poll_dir {
+                        if writable && !games.is_empty() {
+                            let _ = std::fs::write(
+                                dir.join("_fling_updates.txt"),
+                                updates::render_fling_cache(&st.fling),
+                            );
+                            let _ = std::fs::write(
+                                dir.join("_recent_marks.txt"),
+                                tm_core::marks::render_marks(&st.marks),
+                            );
+                        }
+                        if !games.is_empty() {
+                            rescan_dir = Some(dir.clone());
+                        }
+                    }
+                    st.modal = Some(ModalData {
+                        caption: "游戏修改器更新".to_string(),
+                        text: format!(
+                            "检查完成：{n} 款游戏，其中 {cnt} 款在 FLiNG 上有更新的版本。\n自动下载：成功 {ok} 款，失败 {fail} 款。"
+                        ),
+                        yes_no: false,
+                        warn: fail > 0,
+                        tag: None,
+                    });
                     changed = true;
                 }
             }

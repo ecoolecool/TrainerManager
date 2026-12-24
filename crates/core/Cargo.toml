@@ -1,6 +1,6 @@
 [package]
 name = "tm-core"
-version = "0.9.22"
+version = "0.9.23"
 edition.workspace = true
 license.workspace = true
 description = "修改器管理器核心逻辑：便携路径/配置回退/命名清洗/匹配评分/徽章/FLiNG 比对（无 Win32/UI/WebView2 依赖）"
