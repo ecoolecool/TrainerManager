@@ -359,6 +359,8 @@ impl Gfx {
             .map_err(|e| GfxError::Init(format!("D2D1CreateFactory: {e}")))?;
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| GfxError::Init(format!("DWriteCreateFactory: {e}")))?;
+            // v0.9.6（Strata 风格排版）：正文 12.5px、小字 10.5px、粗体标题 13.5px、
+            // 弹窗正文 13.5px；Segoe UI 保持不变（与 Strata 的系统无衬线一致）。
             let text_fmt = dw
                 .CreateTextFormat(
                     w!("Segoe UI"),
@@ -366,7 +368,7 @@ impl Gfx {
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
-                    12.0,
+                    12.5,
                     w!("zh-cn"),
                 )
                 .map_err(|e| GfxError::Init(format!("CreateTextFormat: {e}")))?;
@@ -380,7 +382,7 @@ impl Gfx {
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
-                    10.0,
+                    10.5,
                     w!("zh-cn"),
                 )
                 .map_err(|e| GfxError::Init(format!("CreateTextFormat small: {e}")))?;
@@ -395,7 +397,7 @@ impl Gfx {
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
-                    12.0,
+                    12.5,
                     w!("zh-cn"),
                 )
                 .map_err(|e| GfxError::Init(format!("CreateTextFormat center: {e}")))?;
@@ -406,7 +408,7 @@ impl Gfx {
             center_fmt
                 .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)
                 .map_err(|e| GfxError::Init(format!("SetParagraphAlignment center: {e}")))?;
-            // 粗体 13px（C# 9.75pt，游戏名/标题条）
+            // 粗体 13.5px（游戏名/标题条；v0.9.6 Strata 风格标题略放大）
             let bold_fmt = dw
                 .CreateTextFormat(
                     w!("Segoe UI"),
@@ -414,7 +416,7 @@ impl Gfx {
                     DWRITE_FONT_WEIGHT_BOLD,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
-                    13.0,
+                    13.5,
                     w!("zh-cn"),
                 )
                 .map_err(|e| GfxError::Init(format!("CreateTextFormat bold: {e}")))?;
@@ -439,7 +441,7 @@ impl Gfx {
             pill_fmt
                 .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)
                 .map_err(|e| GfxError::Init(format!("SetParagraphAlignment pill: {e}")))?;
-            // 常规 13px（DarkMsg 正文）
+            // 常规 13.5px（DarkMsg 正文；v0.9.6 与 Strata 正文字号对齐）
             let body_fmt = dw
                 .CreateTextFormat(
                     w!("Segoe UI"),
@@ -447,7 +449,7 @@ impl Gfx {
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
-                    13.0,
+                    13.5,
                     w!("zh-cn"),
                 )
                 .map_err(|e| GfxError::Init(format!("CreateTextFormat body: {e}")))?;
@@ -1055,7 +1057,7 @@ impl Gfx {
             let avail = ncol_w - (ntx - rx) - 40.0 * s;
             self.draw_text(
                 rt,
-                &self.truncate(&row.name, avail / s, 12.0),
+                &self.truncate(&row.name, avail / s, 12.5),
                 &self.text_fmt,
                 ntx,
                 y + (row_h - 18.0 * s) / 2.0,
@@ -1069,7 +1071,7 @@ impl Gfx {
                 let ph = 15.0 * s;
                 let px = rx + ncol_w - 8.0 * s - pw;
                 let py = y + (row_h - ph) / 2.0;
-                self.fill_round(rt, px, py, pw, ph, 7.0 * s, Color::rgb(0x2F, 0x9E, 0x44));
+                self.fill_round(rt, px, py, pw, ph, 7.0 * s, Color::rgb(0x30, 0xA4, 0x6C));
                 self.draw_text_c(rt, "新", &self.pill_fmt, px, py, pw, ph, Color::rgb(0xFF, 0xFF, 0xFF));
             }
             // 修改时间 / 大小 / 游戏
@@ -1078,7 +1080,7 @@ impl Gfx {
                 let cw = cols.widths[j + 1] * s;
                 self.draw_text(
                     rt,
-                    &self.truncate(text, cw / s - 12.0, 12.0),
+                    &self.truncate(text, cw / s - 12.0, 12.5),
                     &self.text_fmt,
                     cx + 6.0 * s,
                     y + (row_h - 18.0 * s) / 2.0,
@@ -1194,7 +1196,7 @@ impl Gfx {
                 let ph = 17.0 * s;
                 let px = right_limit - cnt_w - 8.0 * s - pw;
                 let py = y + 9.0 * s;
-                let c = if *upd { Color::rgb(0xE8, 0xA3, 0x3D) } else { Color::rgb(0x2F, 0x9E, 0x44) };
+                let c = if *upd { Color::rgb(0xE8, 0xA3, 0x3D) } else { Color::rgb(0x30, 0xA4, 0x6C) };
                 self.fill_round(rt, px, py, pw, ph, 8.0 * s, c);
                 self.draw_text_c(rt, &label, &self.pill_fmt, px, py, pw, ph, Color::rgb(0xFF, 0xFF, 0xFF));
                 avail -= pw + 8.0 * s;
@@ -1210,7 +1212,7 @@ impl Gfx {
             }
             self.draw_text(
                 rt,
-                &self.truncate(item.cn.as_deref().unwrap_or(&item.title), avail / s, 13.0),
+                &self.truncate(item.cn.as_deref().unwrap_or(&item.title), avail / s, 13.5),
                 &self.bold_fmt,
                 txx,
                 y + 8.0 * s,
@@ -1221,7 +1223,7 @@ impl Gfx {
             if item.cn.is_some() {
                 self.draw_text(
                     rt,
-                    &self.truncate(&item.title, avail2 / s, 10.0),
+                    &self.truncate(&item.title, avail2 / s, 10.5),
                     &self.small_fmt,
                     txx,
                     y + 29.0 * s,
@@ -1291,7 +1293,8 @@ impl Gfx {
         // 运行（accent，图块视图隐藏；悬停 C# primary MouseOver #2B9BFF）
         if let Some(r) = lay.run {
             let bg = if hovered(self.frame.mouse, r.x, r.y, r.w, r.h) {
-                Color::rgb(0x2B, 0x9B, 0xFF)
+                // Strata 风格 hover：accent 提亮一档
+                Color::rgb(0x5B, 0x9B, 0xFA)
             } else {
                 pal.accent
             };
