@@ -1197,18 +1197,17 @@ impl Gfx {
                 c2,
             );
 
-            // 标记 pill（计数左侧）。v0.9.13：两种标记分开命名+配色——
-            // upd = 下载到新修改器 → "新增 MM-DD" 绿色（与文件"新"pill 呼应）；
-            // new = 游戏首次入库 → "入库 MM-DD" 蓝色。
+            // 标记 pill（计数左侧）。v0.9.14：只显示"新增"（下载到新修改器，
+            // 绿色，与文件"新"pill 呼应）；"入库"标记不再显示（数据仍照常记录，
+            // 与 C# marks 文件保持兼容）。
             let mut avail = right_limit - cnt_w - txx - 6.0 * s;
-            if let Some((upd, mmdd)) = &item.mark {
-                let label = format!("{} {mmdd}", if *upd { "新增" } else { "入库" });
+            if let Some((true, mmdd)) = &item.mark {
+                let label = format!("新增 {mmdd}");
                 let pw = (self.text_width(&label, 10.5) + 14.0) * s;
                 let ph = 17.0 * s;
                 let px = right_limit - cnt_w - 8.0 * s - pw;
                 let py = y + 9.0 * s;
-                let c = if *upd { Color::rgb(0x30, 0xA4, 0x6C) } else { Color::rgb(0x3B, 0x82, 0xF6) };
-                self.fill_round(rt, px, py, pw, ph, 8.0 * s, c);
+                self.fill_round(rt, px, py, pw, ph, 8.0 * s, Color::rgb(0x30, 0xA4, 0x6C));
                 self.draw_text_c(rt, &label, &self.pill_fmt, px, py, pw, ph, Color::rgb(0xFF, 0xFF, 0xFF));
                 avail -= pw + 8.0 * s;
             }
