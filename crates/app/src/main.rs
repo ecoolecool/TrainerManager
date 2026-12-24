@@ -366,6 +366,52 @@ struct PathsData {
     scroll: f32,
 }
 
+/// v0.9.17 在插入符处内联插入一段文本（粘贴，C# TextBox Ctrl+V 行为）：
+/// \r\n 归一为 \n；多行拆多行（末行与插入符右侧原文合行）；插入符停在末尾。
+fn paths_insert_text(d: &mut PathsData, text: &str) {
+    let clean = text.replace("\r\n", "\n").replace('\r', "\n");
+    let clean = clean.trim_end_matches('\n');
+    if clean.is_empty() {
+        return;
+    }
+    let added: Vec<String> = clean.split('\n').map(|l| l.trim().to_string()).collect();
+    let chars: Vec<char> = d.lines[d.caret_line].chars().collect();
+    let col = d.caret_col.min(chars.len());
+    let head: String = chars[..col].iter().collect();
+    let rest: String = chars[col..].iter().collect();
+    let last = added[added.len() - 1].clone();
+    let tail_line = if rest.is_empty() {
+        last.clone()
+    } else {
+        format!("{last}{rest}")
+    };
+    let mut new_lines = vec![head];
+    new_lines.extend(added[..added.len() - 1].iter().cloned());
+    new_lines.push(tail_line);
+    d.lines.splice(d.caret_line..d.caret_line + 1, new_lines);
+    d.caret_line += added.len() - 1;
+    d.caret_col = last.chars().count() + rest.chars().count();
+}
+
+/// v0.9.17 把一行文本作为独立新行插入（浏览选目录）：当前行在插入符处
+/// 拆开，选中目录独占一行；文本框全空时直接填入该行。
+fn paths_insert_line(d: &mut PathsData, line: &str) {
+    if d.lines.len() == 1 && d.lines[0].trim().is_empty() {
+        d.lines[0] = line.to_string();
+        d.caret_line = 0;
+        d.caret_col = line.chars().count();
+        return;
+    }
+    let chars: Vec<char> = d.lines[d.caret_line].chars().collect();
+    let col = d.caret_col.min(chars.len());
+    let head: String = chars[..col].iter().collect();
+    let rest: String = chars[col..].iter().collect();
+    d.lines
+        .splice(d.caret_line..d.caret_line + 1, [head, line.to_string(), rest]);
+    d.caret_line += 1;
+    d.caret_col = line.chars().count();
+}
+
 /// 右键菜单项（C# AttachGameMenu 1183-1272 完整顺序：9 项 + 1 分隔条）。
 /// (文字, 是否分隔条)。下标即 C# 菜单语义编号（分隔条不可命中）。
 fn menu_items() -> Vec<(String, bool)> {
@@ -1258,6 +1304,8 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
         let mut do_fling_cover: Option<String> = None;
         // v0.7.0 工具栏三菜单流程（解锁后执行；语义见对应 C# 函数）
         let mut do_open_paths = false;
+        // v0.9.17 安装路径对话框"浏览..."（模态目录选择，事件处理后执行）
+        let mut do_browse = false;
         let mut do_check_updates: Option<bool> = None;
         let mut do_fetch_missing: Option<bool> = None;
         let mut do_missing_start: Option<Vec<(String, Option<String>)>> = None;
@@ -1542,6 +1590,15 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                     let l = len(d);
                                     d.caret_col = l;
                                 }
+                                0x56 => {
+                                    // Ctrl+V 粘贴（v0.9.17；Ctrl 按住时 WM_CHAR
+                                    // 发的是被平台层过滤的 0x16 控制符，不会重复插入）
+                                    if tm_platform::win::window::ctrl_held() {
+                                        if let Some(t) = tm_platform::win::clipboard::get_text() {
+                                            paths_insert_text(d, &t);
+                                        }
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -1563,6 +1620,18 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                         let lay = paths_layout(client_w, client_h);
                         if lay.close.contains(x, y) || lay.btn_cancel.contains(x, y) {
                             st.paths_dlg = None;
+                        } else if lay.btn_paste.contains(x, y) {
+                            // v0.9.17 粘贴按钮（与 Ctrl+V 同一路径）
+                            if let Some(t) = tm_platform::win::clipboard::get_text() {
+                                if let Some(d) = st.paths_dlg.as_mut() {
+                                    paths_insert_text(d, &t);
+                                    st.dirty = true;
+                                }
+                            }
+                        } else if lay.btn_browse.contains(x, y) {
+                            // v0.9.17 浏览目录：SHBrowseForFolderW 是模态阻塞调用，
+                            // 不能在输入回调里跑 → 置标志，事件处理后（锁外）执行
+                            do_browse = true;
                         } else if lay.txt.contains(x, y) {
                             // 点击定位插入符（C# TextBox 点击行为，v0.9.15 补齐）
                             if let Some(d) = st.paths_dlg.as_mut() {
@@ -2515,6 +2584,17 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
             });
             st.caret_on = true; // 打开即见插入符（闪烁相位由 poll 驱动）
             st.dirty = true;
+        }
+        if do_browse {
+            // v0.9.17 SHBrowseForFolderW 模态选目录（UI 线程，等同 C# 弹对话框）；
+            // 选中 → 作为独立新行填入文本框，用户再点"保存并检索"。
+            if let Some(dir) = tm_platform::win::clipboard::pick_folder() {
+                let mut st = f5_shared.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(d) = st.paths_dlg.as_mut() {
+                    paths_insert_line(d, &dir);
+                    st.dirty = true;
+                }
+            }
         }
         if do_paths_saved {
             // C# 3026：保存成功后 StartPlatformScan() ≙ 重扫 + 后台平台检测。

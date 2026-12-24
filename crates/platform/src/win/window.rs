@@ -13,7 +13,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::Win32::UI::Input::Ime::{ImmAssociateContext, HIMC};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE,
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE,
+    VK_CONTROL,
 };
 
 use super::render::{FrameSnapshot, Gfx};
@@ -98,6 +99,12 @@ const WM_ACTIVATE_LOCAL: u32 = 0x0006;
 /// 与创建后各断一次。
 unsafe fn disable_ime(hwnd: HWND) {
     let _ = ImmAssociateContext(hwnd, HIMC(std::ptr::null_mut()));
+}
+
+/// v0.9.17 Ctrl 是否按住（安装路径对话框 Ctrl+V 粘贴判定；
+/// GetKeyState 高位 = 按键当前处于按下态）。
+pub fn ctrl_held() -> bool {
+    unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

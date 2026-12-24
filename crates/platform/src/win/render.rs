@@ -2130,7 +2130,10 @@ impl Gfx {
         unsafe {
             rt.PopAxisAlignedClip();
         }
-        // 按钮：保存并检索 / 取消（次级样式，C# 268,214 / 364,214）
+        // 按钮：保存并检索 / 取消（次级样式，C# 268,214 / 364,214）；
+        // v0.9.17 左下增：浏览...（选目录）/ 粘贴（剪贴板 CF_UNICODETEXT）
+        self.draw_plain_btn(rt, "浏览...", lay.btn_browse, s, mouse);
+        self.draw_plain_btn(rt, "粘贴", lay.btn_paste, s, mouse);
         self.draw_plain_btn(rt, "保存并检索", lay.btn_ok, s, mouse);
         self.draw_plain_btn(rt, "取消", lay.btn_cancel, s, mouse);
     }

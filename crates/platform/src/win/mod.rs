@@ -2,6 +2,8 @@
 //! 依赖方向：tm-app → tm-platform → tm-core；本模块不引用 tokio/reqwest。
 
 #[cfg(windows)]
+pub mod clipboard;
+#[cfg(windows)]
 pub mod detect;
 #[cfg(windows)]
 pub mod layout;

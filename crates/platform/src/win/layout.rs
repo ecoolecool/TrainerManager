@@ -709,7 +709,8 @@ pub const PATHS_H: f32 = 260.0;
 pub const PATHS_LINE_H: f32 = 18.0;
 
 /// 安装路径对话框几何：close = ✕；title = 粗体标题行；hint = 提示两行；
-/// txt = 多行文本区；btn_ok = "保存并检索"；btn_cancel = "取消"。
+/// txt = 多行文本区；btn_ok = "保存并检索"；btn_cancel = "取消"；
+/// v0.9.17 增：btn_browse = "浏览..."（选目录）、btn_paste = "粘贴"（剪贴板）。
 pub struct PathsLayout {
     pub x: f32,
     pub y: f32,
@@ -721,6 +722,8 @@ pub struct PathsLayout {
     pub txt: Rect,
     pub btn_ok: Rect,
     pub btn_cancel: Rect,
+    pub btn_browse: Rect,
+    pub btn_paste: Rect,
 }
 
 /// 安装路径对话框布局：固定 460×292（32 标题 + 260 正文），居中。
@@ -741,6 +744,9 @@ pub fn paths_layout(client_w: f32, client_h: f32) -> PathsLayout {
         txt: Rect::new(x + 16.0, top + 78.0, 428.0, 120.0),
         btn_ok: Rect::new(x + 268.0, top + 214.0, 90.0, 30.0),
         btn_cancel: Rect::new(x + 364.0, top + 214.0, 80.0, 30.0),
+        // v0.9.17：左下"浏览..."/"粘贴"（与 C# 按钮同行高 30，左对齐文本区）
+        btn_browse: Rect::new(x + 16.0, top + 214.0, 90.0, 30.0),
+        btn_paste: Rect::new(x + 112.0, top + 214.0, 80.0, 30.0),
     }
 }
 
@@ -1080,5 +1086,11 @@ mod tests {
         assert!((lay.btn_cancel.x - (lay.x + 364.0)).abs() < 0.01);
         assert!(lay.btn_cancel.bottom() <= lay.y + lay.ch);
         assert!((lay.close.x - (lay.x + lay.cw - 36.0)).abs() < 0.01);
+        // v0.9.17：浏览...(16,246,90×30) 粘贴(112,246,80×30)，与保存钮同行、不相交
+        assert!((lay.btn_browse.x - (lay.x + 16.0)).abs() < 0.01);
+        assert!((lay.btn_browse.y - (lay.y + 246.0)).abs() < 0.01);
+        assert!((lay.btn_paste.x - (lay.x + 112.0)).abs() < 0.01);
+        assert!(lay.btn_browse.x + lay.btn_browse.w <= lay.btn_paste.x);
+        assert!(lay.btn_paste.x + lay.btn_paste.w <= lay.btn_ok.x);
     }
 }
