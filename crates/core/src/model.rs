@@ -25,11 +25,14 @@ impl Platform {
 }
 
 /// v5.33 胶囊徽章种类：新增 / 更新。
+/// v0.9.16：Fling 仅用于渲染（FLiNG 有未确认新版本，C# 图块"有新版本"红标
+/// / 左列表红胶囊的等价物），不会写入 _recent_marks.txt（parse 不识别）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BadgeKind {
     New,
     Upd,
+    Fling,
 }
 
 impl BadgeKind {
@@ -37,6 +40,7 @@ impl BadgeKind {
         match self {
             BadgeKind::New => "new",
             BadgeKind::Upd => "upd",
+            BadgeKind::Fling => "fling",
         }
     }
 

@@ -3405,6 +3405,7 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
             installed: true,
             is_all: true,
             mark: None,
+            fling: None,
             platform: None,
             cover: None,
         }];
@@ -3417,6 +3418,15 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
                     None
                 }
             });
+            // v0.9.16：FLiNG 有未确认新版本 → 行 2 红胶囊（与图块"更"角标
+            // 同条件 has_update && !seen，两侧同步；C# 4252 红胶囊的等价物）。
+            let fling_pill = fling.get(&r.game).and_then(|fi| {
+                if fi.has_update && !fi.seen {
+                    fi.modified.map(|d| d.format("%m-%d").to_string())
+                } else {
+                    None
+                }
+            });
             left_items.push(GameItem {
                 title: r.game.clone(),
                 cn: r.cn.clone(),
@@ -3424,6 +3434,7 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
                 installed: r.platform.is_some(),
                 is_all: false,
                 mark,
+                fling: fling_pill,
                 platform: r.platform,
                 cover: r.cover.clone(),
             });
@@ -3437,10 +3448,14 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
             gl.iter()
                 .map(|&gi| {
                     let r = &rows[gi];
+                    // v0.9.16：角标与左侧列表同步——FLiNG 未确认新版本 → 红"更"
+                    // （列表行 2 红胶囊同条件）；fresh "upd" 标记（下载到新修改器）
+                    // → 绿"新"（列表绿"新增"胶囊）。"入库"（new）标记两侧都不显示
+                    // （v0.9.14 用户要求，图块此前漏同步）。
                     let badge = match fling.get(&r.game) {
-                        Some(fi) if fi.has_update && !fi.seen => Some(BadgeKind::Upd),
+                        Some(fi) if fi.has_update && !fi.seen => Some(BadgeKind::Fling),
                         _ => marks.get(&r.game).and_then(|&(k, d)| {
-                            if is_fresh(d, today) {
+                            if k == BadgeKind::Upd && is_fresh(d, today) {
                                 Some(k)
                             } else {
                                 None
@@ -3535,6 +3550,13 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
 
     // ---- 写回阶段 ----
     st.vis_games = vis_games;
+    // v0.9.16：过滤结果集变化后钳制残留滚动量——否则搜索把列表缩到几条时，
+    // 旧 scroll_left 会把全部行裁掉，左列表显示空白（此前搜索+滚动组合可复现）。
+    {
+        let count_l = st.vis_games.len() as f32 + 1.0;
+        let view_h = (st.cli_h - game_list_top() - STATUS_H).max(0.0);
+        st.scroll_left = clamp_scroll(st.scroll_left, count_l * GAME_ITEM_H, view_h);
+    }
     st.cur_flat = cur_flat;
     st.list_paths = list_paths.clone();
     let list_sel = if list.is_some() {

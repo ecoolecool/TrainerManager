@@ -70,6 +70,10 @@ pub struct GameItem {
     pub is_all: bool,
     /// 标记 pill（"新增 MM-DD" 绿 / "更新 MM-DD" 橙）：(是否更新, "MM-DD")；None = 无标记。
     pub mark: Option<(bool, String)>,
+    /// FLiNG 有未确认新版本（v0.9.16，C# 4252-4323 红胶囊的等价物）：
+    /// Some("MM-DD") → 行 2 右侧红胶囊"有新版本 MM-DD"，替代平台标记；
+    /// 与图块右上"更"角标同条件（has_update && !seen），保证两侧同步。
+    pub fling: Option<String>,
     /// 平台标记（v0.9.2：行 2 右侧胶囊，与图块左上角同款配色）。
     pub platform: Option<Platform>,
     pub cover: Option<RgbaImage>,
@@ -814,11 +818,15 @@ impl Gfx {
     }
 
     fn draw_badge(&self, rt: &ID2D1RenderTarget, kind: BadgeKind, x: f32, y: f32, s: f32, pal: &Palette) {
-        self.fill_round(rt, x, y, BADGE_W * s, BADGE_H * s, 4.0 * s, pal.badge);
-        let text = match kind {
-            BadgeKind::New => "新",
-            BadgeKind::Upd => "更",
+        // v0.9.16：与左侧列表徽章同步——"新"=下载到新修改器（upd 标记，绿色，
+        // 呼应列表"新增 MM-DD"胶囊与文件"新"pill）；"更"=FLiNG 有未确认新版本
+        // （红色）。"入库"（new 标记）不再出现在图块角标上。
+        let (text, bg) = match kind {
+            BadgeKind::New => ("新", Color::rgb(0x30, 0xA4, 0x6C)),
+            BadgeKind::Upd => ("新", Color::rgb(0x30, 0xA4, 0x6C)),
+            BadgeKind::Fling => ("更", pal.badge),
         };
+        self.fill_round(rt, x, y, BADGE_W * s, BADGE_H * s, 4.0 * s, bg);
         // v0.9.9 pill_fmt（粗体 10.5、水平+垂直居中）：原 small_fmt 左对齐顶对齐，
         // "新/更"字贴在徽章左上角，观感不居中。
         self.draw_text(
@@ -1212,13 +1220,33 @@ impl Gfx {
                 avail -= pw + 8.0 * s;
             }
 
-            // 行 1：中文名（无则英文名）粗体；行 2：英文名（右侧让位平台标记）
+            // 行 1：中文名（无则英文名）粗体；行 2：英文名（右侧让位胶囊）
+            // v0.9.16：FLiNG 有新版本 → 行 2 右侧红胶囊"有新版本 MM-DD"，
+            // 替代平台标记（C# 4275-4294：已有更新徽章时不重复画平台标记；
+            // 4264-4265：空间不足放弃徽章）。与图块"更"角标同条件，两侧同步。
             let mut avail2 = avail;
-            if let Some(p) = item.platform {
-                let tw = self.platform_tag_w(p, s);
-                self.draw_platform_tag(rt, p, right_limit - cnt_w - 8.0 * s - tw, y + 28.0 * s, s);
-                avail2 = (right_limit - cnt_w - 8.0 * s - tw - 6.0 * s).max(txx);
-                avail2 -= txx;
+            let mut pill_drawn = false;
+            if let Some(d) = &item.fling {
+                let label = format!("有新版本 {d}");
+                let pw = (self.text_width(&label, 10.5) + 14.0) * s;
+                let ph = 17.0 * s;
+                let py = y + 28.0 * s;
+                let px = right_limit - cnt_w - 8.0 * s - pw;
+                if px - txx >= 30.0 * s {
+                    self.fill_round(rt, px, py, pw, ph, 8.0 * s, pal.badge);
+                    self.draw_text_c(rt, &label, &self.pill_fmt, px, py, pw, ph, Color::rgb(0xFF, 0xFF, 0xFF));
+                    avail2 = (px - 6.0 * s).max(txx);
+                    avail2 -= txx;
+                    pill_drawn = true;
+                }
+            }
+            if !pill_drawn {
+                if let Some(p) = item.platform {
+                    let tw = self.platform_tag_w(p, s);
+                    self.draw_platform_tag(rt, p, right_limit - cnt_w - 8.0 * s - tw, y + 28.0 * s, s);
+                    avail2 = (right_limit - cnt_w - 8.0 * s - tw - 6.0 * s).max(txx);
+                    avail2 -= txx;
+                }
             }
             self.draw_text(
                 rt,
