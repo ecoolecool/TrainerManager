@@ -2,8 +2,17 @@
 //! `CleanHtmlTitle` 2338、`PickBestAppId` 2347）。
 use crate::naming::tokenize_words;
 
+/// 虚词/冠词：多出来的这些词不算"无关词"（"The Witcher 3 Wild Hunt" 对查询
+/// "Witcher 3" 只多出 wild/hunt 两个实词，属合理匹配）。
+const FILLER_WORDS: [&str; 7] = ["the", "a", "an", "of", "in", "to", "and"];
+
 /// 匹配评分（越低越好，-1 = 不可用），语义与 C# 注释逐条对齐：
 /// 0 = 完全一致；1..99 = 查询词全命中且结果多出别的词；100+ = 结果名的词全在查询里。
+/// v0.9.10：查询词全命中但结果多出的**实词**明显多于查询词数（> 查询词数 + 2）
+/// 时判 -1 —— 防止 Steam 搜不到目标游戏（如下架）时把只沾边的 DLC/无关游戏
+/// 当成封面来源（实例：搜 "Alan Wake 2" 只剩 "Beat Saber - Monstercat Mixtape
+/// 2 - Alan Walker - 'Wake Up'" 一个候选，多出 6 个实词，旧规则会盲选它）。
+/// 阈值留 +2 是给 "Silksong" → "Hollow Knight: Silksong" 这类单关键词搜索让路。
 pub fn name_match_score(query: &str, name: &str) -> i32 {
     let qt = tokenize_words(query);
     let nt = tokenize_words(name);
@@ -16,10 +25,17 @@ pub fn name_match_score(query: &str, name: &str) -> i32 {
             return 0;
         }
         let mut extra = 0;
+        let mut extra_words = 0usize;
         for n in &nt {
             if !qt.iter().any(|q| q == n) {
                 extra += if n.chars().count() > 2 { 2 } else { 1 };
+                if !FILLER_WORDS.contains(&n.as_str()) {
+                    extra_words += 1;
+                }
             }
+        }
+        if extra_words > qt.len() + 2 {
+            return -1;
         }
         return 1 + extra as i32;
     }
@@ -119,6 +135,29 @@ mod tests {
         assert_eq!(name_match_score("Dying Light Enhanced Edition", "Dying Light"), 102);
         // 反过来结果多出两个长词：1 + 2 + 2
         assert_eq!(name_match_score("Dying Light", "Dying Light Enhanced Edition"), 5);
+    }
+
+    #[test]
+    fn filler_words_dont_count_as_extra() {
+        // 查询 "Witcher 3"，结果只多出实词 wild/hunt（"the" 是虚词）：仍可用
+        assert_eq!(name_match_score("Witcher 3", "The Witcher 3 Wild Hunt"), 7);
+    }
+
+    #[test]
+    fn too_many_unrelated_words_rejected() {
+        // v0.9.10：Steam 已搜不到 "Alan Wake 2"（下架），storesearch 只剩一个
+        // 沾边 DLC；查询词虽全命中，但结果多出 6 个实词 > 3+2 => 拒绝。
+        // 对照：单关键词 "Silksong" 匹配 "Hollow Knight: Silksong"（多 2 实词）仍放行。
+        assert_eq!(name_match_score("Silksong", "Hollow Knight: Silksong"), 5);
+        assert_eq!(
+            name_match_score(
+                "Alan Wake 2",
+                "Beat Saber - Monstercat Mixtape 2 - Alan Walker - Wake Up"
+            ),
+            -1
+        );
+        // 正常加长结果不受影响：实词多出 2 ≤ 查询 3
+        assert_eq!(name_match_score("Alan Wake 2", "Alan Wake 2 Final Draft"), 5);
     }
 
     #[test]
