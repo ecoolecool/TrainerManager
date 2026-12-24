@@ -1564,6 +1564,34 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                     inp.caret = len;
                                     st.dirty = true;
                                 }
+                                0x56 => {
+                                    // Ctrl+V 粘贴（v0.9.24 与路径对话框同款；单行
+                                    // 输入剥掉换行符，Ctrl 按住时 WM_CHAR 发的是被
+                                    // 平台层过滤的 0x16，不会重复插入）
+                                    if tm_platform::win::window::ctrl_held() {
+                                        if let Some(t) = tm_platform::win::clipboard::get_text() {
+                                            let t: String = t
+                                                .chars()
+                                                .filter(|c| !matches!(c, '\r' | '\n'))
+                                                .collect();
+                                            if !t.is_empty() {
+                                                if inp.sel_all {
+                                                    inp.text.clear();
+                                                    inp.caret = 0;
+                                                    inp.sel_all = false;
+                                                }
+                                                let col = inp.caret.min(len);
+                                                let n = t.chars().count();
+                                                let mut chars: Vec<char> = inp.text.chars().collect();
+                                                for (i, c) in t.chars().enumerate() {
+                                                    chars.insert(col + i, c);
+                                                }
+                                                inp.text = chars.into_iter().collect();
+                                                inp.caret = col + n;
+                                            }
+                                        }
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -1952,6 +1980,30 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                     }
                                 }
                                 st.dirty = true;
+                            }
+                            0x56 => {
+                                // Ctrl+V 粘贴搜索框（v0.9.24；单行剥换行符）
+                                if q_focus && tm_platform::win::window::ctrl_held() {
+                                    if let Some(t) = tm_platform::win::clipboard::get_text() {
+                                        let t: String = t
+                                            .chars()
+                                            .filter(|c| !matches!(c, '\r' | '\n'))
+                                            .collect();
+                                        if !t.is_empty() {
+                                            if let Some(d) = st.fling_dlg.as_mut() {
+                                                let mut cs: Vec<char> = d.q.chars().collect();
+                                                let col = d.caret.min(cs.len());
+                                                let n = t.chars().count();
+                                                for (i, c) in t.chars().enumerate() {
+                                                    cs.insert(col + i, c);
+                                                }
+                                                d.q = cs.into_iter().collect();
+                                                d.caret = col + n;
+                                            }
+                                            st.dirty = true;
+                                        }
+                                    }
+                                }
                             }
                             _ => {}
                         }
