@@ -826,6 +826,8 @@ impl Gfx {
 
     /// 平台标记胶囊（v0.9.2；C# 4324-4340 配色：Steam 浅蓝底深蓝字、
     /// Epic 白底黑字、PC 绿底白字）。x/y 为设备像素，内部按 s 缩放。
+    /// v0.9.3：尺寸/圆角与右上角"新/更"徽章统一（BADGE_H 高、4px 圆角），
+    /// 图块上贴封面角绘制，两角标位置对称。
     fn draw_platform_tag(&self, rt: &ID2D1RenderTarget, p: Platform, x: f32, y: f32, s: f32) {
         let label = p.as_str();
         let (bg, fg) = match p {
@@ -834,8 +836,8 @@ impl Gfx {
             Platform::Pc => (Color::rgb(0x4C, 0xAF, 0x50), Color::rgb(0xFF, 0xFF, 0xFF)),
         };
         let w = (self.text_width(label, 10.5) + 14.0) * s;
-        let h = 17.0 * s;
-        self.fill_round(rt, x, y, w, h, 8.0 * s, bg);
+        let h = BADGE_H * s;
+        self.fill_round(rt, x, y, w, h, 4.0 * s, bg);
         self.draw_text_c(rt, label, &self.pill_fmt, x, y, w, h, fg);
     }
 
@@ -896,12 +898,12 @@ impl Gfx {
                 }
             }
 
-            // 角标（右上"新/更"）+ 平台标记（左上，v0.9.2 移入封面角）
+            // 角标（右上"新/更"）+ 平台标记（v0.9.3：贴封面左上角，与右上徽章对称）
             if let Some(kind) = item.badge {
                 self.draw_badge(rt, kind, cx + cs - BADGE_W * s, cy, s, &frame.palette);
             }
             if let Some(p) = item.platform {
-                self.draw_platform_tag(rt, p, cx + 5.0 * s, cy + 5.0 * s, s);
+                self.draw_platform_tag(rt, p, cx, cy, s);
             }
 
             // 标题 / 副标题
@@ -1202,7 +1204,7 @@ impl Gfx {
             let mut avail2 = avail;
             if let Some(p) = item.platform {
                 let tw = self.platform_tag_w(p, s);
-                self.draw_platform_tag(rt, p, right_limit - cnt_w - 8.0 * s - tw, y + 27.0 * s, s);
+                self.draw_platform_tag(rt, p, right_limit - cnt_w - 8.0 * s - tw, y + 28.0 * s, s);
                 avail2 = (right_limit - cnt_w - 8.0 * s - tw - 6.0 * s).max(txx);
                 avail2 -= txx;
             }
