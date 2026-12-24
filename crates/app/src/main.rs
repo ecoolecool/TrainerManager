@@ -3475,11 +3475,15 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
         let tiles_mode = sel_game.is_none();
 
         // 5. 左侧游戏列表（首项"全部游戏 (n)"，C# 3852-3858 + GameListBox 4107+）
+        // v0.9.20：首项计数前缀"已装 X/"——已安装 = 有平台标记（与"仅本机已安装"同口径）；
+        // 统计范围与当前过滤后的游戏列表一致（gl）。
+        let installed_cnt = gl.iter().filter(|&&gi| rows[gi].platform.is_some()).count();
         let mut left_items = vec![GameItem {
             title: "全部游戏".to_string(),
             cn: None,
             count: flat.len(),
             installed: true,
+            installed_count: Some(installed_cnt),
             is_all: true,
             mark: None,
             fling: None,
@@ -3509,6 +3513,7 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
                 cn: r.cn.clone(),
                 count: counts[r.game.as_str()],
                 installed: r.platform.is_some(),
+                installed_count: None,
                 is_all: false,
                 mark,
                 fling: fling_pill,

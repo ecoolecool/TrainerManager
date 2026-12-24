@@ -19,9 +19,9 @@ fn demo_frame(mode: ViewMode) -> FrameSnapshot {
     let left = Some(tm_platform::win::render::LeftFrame {
         header: "游戏列表 (3)".into(),
         items: vec![
-            GameItem { title: "心灵杀手2".into(), cn: Some("Alan Wake 2".into()), count: 2, installed: true, is_all: false, mark: Some((true, "12-24".into())), fling: None, platform: Some(Platform::Epic), cover: None },
-            GameItem { title: "Halo Campaign Evolved".into(), cn: None, count: 2, installed: true, is_all: false, mark: None, fling: Some("12-22".into()), platform: Some(Platform::Steam), cover: None },
-            GameItem { title: "空洞骑士".into(), cn: Some("Hollow Knight".into()), count: 1, installed: true, is_all: false, mark: None, fling: None, platform: Some(Platform::Steam), cover: None },
+            GameItem { title: "心灵杀手2".into(), cn: Some("Alan Wake 2".into()), count: 2, installed: true, installed_count: None, is_all: false, mark: Some((true, "12-24".into())), fling: None, platform: Some(Platform::Epic), cover: None },
+            GameItem { title: "Halo Campaign Evolved".into(), cn: None, count: 2, installed: true, installed_count: None, is_all: false, mark: None, fling: Some("12-22".into()), platform: Some(Platform::Steam), cover: None },
+            GameItem { title: "空洞骑士".into(), cn: Some("Hollow Knight".into()), count: 1, installed: true, installed_count: None, is_all: false, mark: None, fling: None, platform: Some(Platform::Steam), cover: None },
         ],
         selected: Some(1),
     });

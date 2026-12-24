@@ -66,6 +66,9 @@ pub struct GameItem {
     pub cn: Option<String>,
     pub count: usize,
     pub installed: bool,
+    /// v0.9.20 "全部游戏"行：Some(已安装数) → 计数画成 "(已装/总)"；
+    /// 普通游戏行 None → "(count)"。已安装 = 有平台标记（Steam/Epic/PC）。
+    pub installed_count: Option<usize>,
     /// 首项"全部游戏"：画蓝紫四格图标而非封面。
     pub is_all: bool,
     /// 标记 pill（"新增 MM-DD" 绿 / "更新 MM-DD" 橙）：(是否更新, "MM-DD")；None = 无标记。
@@ -1191,8 +1194,11 @@ impl Gfx {
                 pal.sub_text
             };
 
-            // 计数（右对齐 subFont）
-            let cnt = format!("({})", item.count);
+            // 计数（右对齐 subFont）；v0.9.20 "全部游戏"行前缀已安装数
+            let cnt = match item.installed_count {
+                Some(inst) => format!("(已装 {inst}/{})", item.count),
+                None => format!("({})", item.count),
+            };
             let cnt_w = self.text_width(&cnt, 10.0) * s;
             self.draw_text(
                 rt,
