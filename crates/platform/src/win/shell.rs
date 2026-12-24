@@ -57,9 +57,86 @@ pub fn select_in_explorer(path: &str) -> Result<(), String> {
 }
 
 /// 启动训练器。elevate=true 时经 runas 动词触发 UAC（唯一提权路径）。
+///
+/// v0.9.4（对齐 C# `Process.Start` 4083-4087）：
+/// - 非提权路径直接 CreateProcessW（工作目录 = 修改器所在目录，C# 4084），
+///   立即返回、绝不弹 Shell 对话框——修"点运行后管理器未响应、修改器未启动"：
+///   原先在 UI 线程同步 ShellExecuteW，一旦系统要弹"打开方式"/错误对话框
+///   或等待 Shell 解析，UI 消息泵即被卡死（标题栏出现"未响应"）。
+/// - runas 仍须走 Shell 动词，但 ShellExecuteW 会阻塞到 UAC 同意框出结果，
+///   故移到工作线程执行；失败消息由该线程用独立消息框提示（UI 不受影响）。
 pub fn run_trainer(path: &str, elevate: bool) -> Result<(), String> {
-    let verb = if elevate { "runas" } else { "open" };
-    exec(verb, path)
+    if elevate {
+        let p = path.to_string();
+        std::thread::spawn(move || {
+            if let Err(e) = exec("runas", &p) {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    MessageBoxW, MB_ICONWARNING, MB_OK,
+                };
+                let text: Vec<u16> =
+                    format!("无法运行:\r\n{e}").encode_utf16().chain(std::iter::once(0)).collect();
+                let cap: Vec<u16> = "修改器管理器".encode_utf16().chain(std::iter::once(0)).collect();
+                unsafe {
+                    MessageBoxW(
+                        None,
+                        windows::core::PCWSTR(text.as_ptr()),
+                        windows::core::PCWSTR(cap.as_ptr()),
+                        MB_OK | MB_ICONWARNING,
+                    );
+                }
+            }
+        });
+        Ok(())
+    } else {
+        create_process(path)
+    }
+}
+
+/// 直接创建进程启动修改器（不经 Shell，无对话框、无阻塞）。
+fn create_process(path: &str) -> Result<(), String> {
+    use std::iter::once;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    if !std::path::Path::new(path).exists() {
+        return Err(format!("文件不存在:\r\n{path}"));
+    }
+    // 工作目录 = 修改器所在目录（C# psi.WorkingDirectory = Path.GetDirectoryName）。
+    let dir = std::path::Path::new(path)
+        .parent()
+        .map(|d| d.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let mut program: Vec<u16> = path.encode_utf16().chain(once(0)).collect();
+    let cwd: Vec<u16> = dir.encode_utf16().chain(once(0)).collect();
+    let mut si = STARTUPINFOW::default();
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut pi = PROCESS_INFORMATION::default();
+    // program/cwd 缓冲必须在调用期间存活（CreateProcessW 可能原地改写命令行缓冲）。
+    let r = unsafe {
+        CreateProcessW(
+            windows::core::PCWSTR(program.as_ptr()),
+            windows::core::PWSTR(program.as_mut_ptr()),
+            None,
+            None,
+            false,
+            Default::default(),
+            None,
+            windows::core::PCWSTR(cwd.as_ptr()),
+            &si,
+            &mut pi,
+        )
+    };
+    if let Err(e) = r {
+        return Err(format!("启动失败: {e}"));
+    }
+    unsafe {
+        let _ = CloseHandle(pi.hProcess);
+        let _ = CloseHandle(pi.hThread);
+    }
+    Ok(())
 }
 
 // ── 文件夹选择对话框（C# ChangeDir 1300 附近：FolderBrowserDialog，
@@ -150,5 +227,58 @@ mod tests {
         assert!(r.is_err());
         let r = open_url("https://evil.example.com");
         assert!(r.is_err());
+    }
+
+    /// 真机手动验证（cargo test -- --ignored）：CreateProcessW 直启路径必须
+    /// 立即返回 Ok，且目标进程真的被拉起来（进程快照内可见）。目标 = GUI 型
+    /// 替身 target\rundir\TestGame\GuiHolder.exe（skeleton 副本，不秒退）。
+    #[test]
+    #[ignore]
+    fn run_trainer_launches_exe_directly() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            CREATE_TOOLHELP_SNAPSHOT_FLAGS,
+        };
+
+        let p = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            r"\..\..\target\rundir\TestGame\GuiHolder.exe"
+        );
+        let t0 = Instant::now();
+        let r = run_trainer(p, false);
+        let elapsed = t0.elapsed();
+        assert!(r.is_ok(), "run_trainer 失败: {r:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "run_trainer 阻塞过久: {elapsed:?}（必须立即返回）"
+        );
+
+        // 进程快照里必须能找到 GuiHolder.exe
+        let mut found = false;
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(CREATE_TOOLHELP_SNAPSHOT_FLAGS(2), 0); // TH32CS_SNAPPROCESS
+            if let Ok(snap) = snap {
+                let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+                pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+                if Process32FirstW(snap, &mut pe).is_ok() {
+                    loop {
+                        let name = String::from_utf16_lossy(&pe.szExeFile)
+                            .trim_end_matches('\0')
+                            .to_string();
+                        if name == "GuiHolder.exe" {
+                            found = true;
+                            break;
+                        }
+                        if Process32NextW(snap, &mut pe).is_err() {
+                            break;
+                        }
+                    }
+                }
+                let _ = CloseHandle(snap);
+            }
+        }
+        assert!(found, "GuiHolder.exe 未被启动（进程快照不可见）");
     }
 }

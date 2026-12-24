@@ -1,7 +1,7 @@
 [package]
 name = "tm-platform"
 description = "TrainerManager 平台交互层：Win32/COM/D2D 渲染、封面解码、主题、Shell、设备丢失恢复"
-version = "0.9.3"
+version = "0.9.4"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -35,6 +35,8 @@ windows = { version = "0.58", features = [
     "Win32_System_Registry",
     "Win32_System_Pipes",
     "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
