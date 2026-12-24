@@ -455,7 +455,7 @@ pub fn run_live(
             WINDOW_STYLE::default(),
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1100,
+            1120,
             760,
             None,
             None,

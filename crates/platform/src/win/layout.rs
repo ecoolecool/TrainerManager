@@ -105,10 +105,20 @@ pub fn tiles_geom(panel_w: f32) -> (usize, f32, f32) {
     (cols, cw, ch)
 }
 
+/// 图块网格首卡相对面板左缘的水平起点：网格比内容区窄时把剩余空间
+/// 均分到两侧（居中），避免右侧出现大片空白（渲染与命中共用同一计算）。
+pub fn tiles_origin_x(panel_w: f32) -> f32 {
+    let cw = COVER + CARD_PAD * 2.0;
+    let (cols, _, _) = tiles_geom(panel_w);
+    let used = cols as f32 * cw + (cols as f32 - 1.0) * GAP;
+    let avail = panel_w - MARGIN * 2.0;
+    MARGIN + ((avail - used) / 2.0).max(0.0)
+}
+
 /// 命中第 i 个图块（panel_left = RIGHT_X；命中卡与卡之间空隙时返回 None）。
 pub fn tile_index_at(panel_left: f32, panel_w: f32, x: f32, y: f32, scroll: f32, count: usize) -> Option<usize> {
     let (cols, cw, ch) = tiles_geom(panel_w);
-    let lx = x - panel_left - MARGIN;
+    let lx = x - panel_left - tiles_origin_x(panel_w);
     let ly = y - content_top() - MARGIN + scroll;
     if lx < 0.0 || ly < 0.0 {
         return None;
@@ -809,20 +819,33 @@ mod tests {
     fn tile_index_hits_card_not_gap() {
         let (cols, cw, ch) = tiles_geom(800.0);
         assert!(cols >= 2);
+        let ox = tiles_origin_x(800.0);
+        // 网格居中：面板 800 有剩余空间，起点应大于 MARGIN
+        assert!(ox > MARGIN, "居中后起点右移");
         // 第一张卡中心
-        let x = RIGHT_X + MARGIN + cw / 2.0;
+        let x = RIGHT_X + ox + cw / 2.0;
         let y = content_top() + MARGIN + ch / 2.0;
         assert_eq!(tile_index_at(RIGHT_X, 800.0, x, y, 0.0, 10), Some(0));
         // 卡右缘外 1px（空隙）不命中
-        let gx = RIGHT_X + MARGIN + cw + 1.0;
+        let gx = RIGHT_X + ox + cw + 1.0;
         assert_eq!(tile_index_at(RIGHT_X, 800.0, gx, y, 0.0, 10), None);
         // 第二列第一行
-        let x2 = RIGHT_X + MARGIN + (cw + GAP) + 2.0;
+        let x2 = RIGHT_X + ox + (cw + GAP) + 2.0;
         assert_eq!(tile_index_at(RIGHT_X, 800.0, x2, y, 0.0, 10), Some(1));
         // 滚动后第一行变第二行
         assert_eq!(tile_index_at(RIGHT_X, 800.0, x, y, ch + GAP, 10), Some(cols));
         // 越界
         assert_eq!(tile_index_at(RIGHT_X, 800.0, x, y, 0.0, 0), None);
+    }
+
+    #[test]
+    fn tiles_origin_centers_leftover() {
+        // 面板刚好放 6 列（1120 窗口：面板 799，需要 784）→ 剩余 15 均分
+        let ox = tiles_origin_x(799.0);
+        assert!((ox - (MARGIN + 7.5)).abs() < 0.01);
+        // 面板窄于网格需求（下限 1 列）→ 不出现负偏移
+        let ox2 = tiles_origin_x(321.0);
+        assert!(ox2 >= MARGIN - 0.01);
     }
 
     #[test]

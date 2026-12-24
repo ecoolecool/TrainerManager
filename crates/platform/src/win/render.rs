@@ -862,6 +862,8 @@ impl Gfx {
         let m = MARGIN * s;
         let g = GAP * s;
         let cols = (((rw) - 2.0 * m + g) / (card_w + g)).floor().max(1.0) as usize;
+        // 网格水平居中：剩余空间均分两侧（与 tile_index_at 共用 tiles_origin_x）
+        let ox = super::layout::tiles_origin_x(rw / s) * s;
         let scroll = frame.scroll.right * s;
 
         unsafe {
@@ -871,7 +873,7 @@ impl Gfx {
         for (i, item) in frame.items.iter().enumerate() {
             let row = (i / cols) as f32;
             let col = (i % cols) as f32;
-            let x = rx + m + col * (card_w + g);
+            let x = rx + ox + col * (card_w + g);
             let y = ry + m + row * (card_h + g) - scroll;
             if y + card_h <= ry || y >= ry + rh {
                 continue; // 视口外整卡剔除
