@@ -7,7 +7,7 @@ use windows::Win32::Foundation::{BOOL, HWND, HINSTANCE, LPARAM, LRESULT, POINT, 
 use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 // MARGINS 在 windows 0.58 挂在 UI::Controls 下（DwmExtendFrameIntoClientArea 同因该 feature 才导出）
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, UpdateWindow};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -200,15 +200,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // HIWORD(wParam) = WHEEL_DELTA(120)/格；v0.9.7 每格滚 80 逻辑像素
                 // （原 40px 不足一行 58px，快速滚动观感"缓慢"）
                 let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
-                let x = (lp.0 as u16) as i16 as f32;
-                let y = ((lp.0 >> 16) as u16) as i16 as f32;
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
                 let st = &mut *(ptr as *mut WinState);
                 let s = st.gfx.scale();
+                // v0.9.8 命中坐标优先取实时光标位置：某些环境（触控板驱动/钩子
+                // 软件/多屏混合 DPI）lParam 坐标可能与光标实际位置不符，导致
+                // "滚左侧列表却滚动右侧"。光标在客户区内则以它为准，否则回退 lParam。
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let mut sp = pt;
+                let _ = ScreenToClient(hwnd, &mut sp);
+                let in_client =
+                    sp.x >= 0 && sp.y >= 0 && sp.x < rc.right && sp.y < rc.bottom;
+                let (px, py) = if in_client {
+                    (sp.x as f32, sp.y as f32)
+                } else {
+                    (
+                        (lp.0 as u16) as i16 as f32,
+                        ((lp.0 >> 16) as u16) as i16 as f32,
+                    )
+                };
                 (st.on_input)(InputEvent::Scroll {
-                    x: x / s,
-                    y: y / s,
+                    x: px / s,
+                    y: py / s,
                     dy: -(delta as f32 / 120.0) * 80.0,
                     client_w: (rc.right - rc.left) as f32 / s,
                     client_h: (rc.bottom - rc.top) as f32 / s,
@@ -306,6 +321,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     client_h: (rc.bottom - rc.top) as f32 / s,
                 });
                 st.push_frame();
+            }
+            LRESULT(0)
+        }
+        // v0.9.8 PerMonitorV2：DPI 变化（窗口拖到不同缩放的屏幕 / 用户改系统缩放）
+        // → 按 lParam 建议矩形重排窗口；scale 已由 gfx.scale() 实时查询，封面缓存
+        // 以物理像素为键自然区分，无需手动清理。
+        0x02E0 => {
+            let sr = lp.0 as *const RECT;
+            if !sr.is_null() {
+                let r = unsafe { *sr };
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER,
+                );
             }
             LRESULT(0)
         }

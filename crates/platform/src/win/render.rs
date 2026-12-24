@@ -488,7 +488,7 @@ impl Gfx {
                 .map_err(|e| GfxError::Init(format!("SetTextAlignment georgia: {e}")))?;
 
             let dpi = GetDpiForWindow(hwnd);
-            let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+            let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }; // v0.9.8 起为缓存默认值，实时查询见 scale()
             Ok(Gfx {
                 factory,
                 dw,
@@ -521,7 +521,12 @@ impl Gfx {
     }
 
     /// 当前 DPI 缩放（逻辑像素 → 设备像素），输入坐标换算用。
-    pub fn scale(&self) -> f32 {
+    /// v0.9.8：改为实时查询——PerMonitorV2 下窗口可被拖到不同缩放的屏幕、
+    /// 用户也可随时改系统缩放；缓存值失效会让滚轮/点击坐标换算错位
+    /// （滚轮 x 被放大 → 左侧列表被误判成右侧区域）。
+    pub fn scale(&mut self) -> f32 {
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+        self.scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
         self.scale
     }
 
@@ -596,7 +601,7 @@ impl Gfx {
         }
 
         let rt = self.rt.as_ref().unwrap().clone();
-        let s = self.scale;
+        let s = self.scale(); // v0.9.8 实时 DPI（顺便刷新缓存字段）
         let pal = self.frame.palette;
         let frame = self.frame.clone();
         let has_bar = frame.toolbar.is_some();

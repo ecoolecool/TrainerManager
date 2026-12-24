@@ -3475,8 +3475,9 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
     };
     let total: usize = st.rows.iter().map(|r| r.files.len()).sum();
     let status = format!(
-        "{}    |    共 {gl_len} 款游戏 / {total} 个修改器文件，当前显示 {flat_len} 项",
-        st.root
+        "{}    |    共 {gl_len} 款游戏 / {total} 个修改器文件，当前显示 {flat_len} 项    |    v{}",
+        st.root,
+        env!("CARGO_PKG_VERSION")
     );
 
     FrameSnapshot {
