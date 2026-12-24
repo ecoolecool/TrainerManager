@@ -2,8 +2,9 @@
 //! 严格对齐 v5.33 行为：
 //! - 搜索词 `Trim().ToLowerInvariant()`，对游戏名或修改器文件名做小写子串匹配；
 //! - 时间筛选：文件修改时间 ∈ [from, now+1d]，`from` 由下拉选项决定；
-//! - 游戏顺序：已安装且有 7 天内新标记 → 已安装 → 有未读更新 → 名称
-//!   （OrdinalIgnoreCase，v5.32 修正：未安装的游戏不置顶）。
+//! - 游戏顺序：已安装且有 7 天内新标记 → 已安装 → 有未读更新 → 有游戏信息 → 名称
+//!   （OrdinalIgnoreCase，v5.32 修正：未安装的游戏不置顶；
+//!   v0.9.28 追加：没搜到游戏信息（无封面且无中文名）的沉底）。
 use std::cmp::Ordering;
 
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
@@ -164,10 +165,13 @@ pub struct GameOrderInfo<'a> {
     pub has_fresh_mark: bool,
     /// 有未读更新（C# `fa.HasUpdate && !fa.Seen`）。
     pub has_unseen_update: bool,
+    /// 搜到了游戏信息（有封面或有中文名）。v0.9.28：无信息的游戏沉底。
+    pub has_info: bool,
 }
 
-/// C# 3851-3869 游戏列表排序比较器：
-/// 1. 已安装且有新标记的置顶；2. 已安装的靠前；3. 有未读更新的靠前；4. 名称（忽略大小写）。
+/// C# 3851-3869 游戏列表排序比较器（v0.9.28 追加第 4 条）：
+/// 1. 已安装且有新标记的置顶；2. 已安装的靠前；3. 有未读更新的靠前；
+/// 4. 搜到游戏信息的靠前（无封面且无中文名的沉底）；5. 名称（忽略大小写）。
 pub fn game_order_cmp(a: &GameOrderInfo, b: &GameOrderInfo) -> Ordering {
     let ma = a.has_fresh_mark && a.installed;
     let mb = b.has_fresh_mark && b.installed;
@@ -179,6 +183,9 @@ pub fn game_order_cmp(a: &GameOrderInfo, b: &GameOrderInfo) -> Ordering {
     }
     if a.has_unseen_update != b.has_unseen_update {
         return if a.has_unseen_update { Ordering::Less } else { Ordering::Greater };
+    }
+    if a.has_info != b.has_info {
+        return if a.has_info { Ordering::Less } else { Ordering::Greater };
     }
     a.game
         .to_lowercase()
@@ -294,13 +301,35 @@ mod tests {
     #[test]
     fn game_order_matches_csharp_comparator() {
         use GameOrderInfo as G;
-        let a = G { game: "Alpha", installed: true, has_fresh_mark: true, has_unseen_update: false };
-        let b = G { game: "Beta", installed: true, has_fresh_mark: false, has_unseen_update: true };
-        let c = G { game: "Gamma", installed: false, has_fresh_mark: true, has_unseen_update: false };
-        let d = G { game: "delta", installed: true, has_fresh_mark: false, has_unseen_update: false };
+        let a = G { game: "Alpha", installed: true, has_fresh_mark: true, has_unseen_update: false, has_info: true };
+        let b = G { game: "Beta", installed: true, has_fresh_mark: false, has_unseen_update: true, has_info: true };
+        let c = G { game: "Gamma", installed: false, has_fresh_mark: true, has_unseen_update: false, has_info: true };
+        let d = G { game: "delta", installed: true, has_fresh_mark: false, has_unseen_update: false, has_info: true };
         let mut v = vec![&b, &c, &d, &a];
         v.sort_by(|x, y| game_order_cmp(x, y));
         // a(装+新标记) < b(装有更新) < d(装) < c(未安装即使有新标记也不置顶)
         assert_eq!(v.iter().map(|g| g.game).collect::<Vec<_>>(), ["Alpha", "Beta", "delta", "Gamma"]);
+    }
+
+    #[test]
+    fn game_without_info_sinks_to_bottom() {
+        // v0.9.28：没搜到游戏信息（无封面且无中文名）的游戏沉底；
+        // 但"已安装"仍优先于"有信息"（装了的排前面）。
+        use GameOrderInfo as G;
+        let installed_no_info = G { game: "InstalledJunk", installed: true, has_fresh_mark: false, has_unseen_update: false, has_info: false };
+        let uninstalled_info = G { game: "Zeta Known", installed: false, has_fresh_mark: false, has_unseen_update: false, has_info: true };
+        let uninstalled_no_info = G { game: "GTA6 Vodka", installed: false, has_fresh_mark: false, has_unseen_update: false, has_info: false };
+        let mut v = vec![&uninstalled_no_info, &uninstalled_info, &installed_no_info];
+        v.sort_by(|x, y| game_order_cmp(x, y));
+        assert_eq!(
+            v.iter().map(|g| g.game).collect::<Vec<_>>(),
+            ["InstalledJunk", "Zeta Known", "GTA6 Vodka"]
+        );
+        // 同为未安装时：有未读更新 优先于 有无信息判断
+        let upd_no_info = G { game: "upd", installed: false, has_fresh_mark: false, has_unseen_update: true, has_info: false };
+        let info_no_upd = G { game: "info", installed: false, has_fresh_mark: false, has_unseen_update: false, has_info: true };
+        let mut v2 = vec![&info_no_upd, &upd_no_info];
+        v2.sort_by(|x, y| game_order_cmp(x, y));
+        assert_eq!(v2.iter().map(|g| g.game).collect::<Vec<_>>(), ["upd", "info"]);
     }
 }
