@@ -1570,10 +1570,12 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                     // 平台层过滤的 0x16，不会重复插入）
                                     if tm_platform::win::window::ctrl_held() {
                                         if let Some(t) = tm_platform::win::clipboard::get_text() {
+                                            // v0.9.26 尾部空白清理（复制源常带尾随空格）
                                             let t: String = t
                                                 .chars()
                                                 .filter(|c| !matches!(c, '\r' | '\n'))
                                                 .collect();
+                                            let t = t.trim_end().to_string();
                                             if !t.is_empty() {
                                                 if inp.sel_all {
                                                     inp.text.clear();
@@ -1985,10 +1987,12 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                 // Ctrl+V 粘贴搜索框（v0.9.24；单行剥换行符）
                                 if q_focus && tm_platform::win::window::ctrl_held() {
                                     if let Some(t) = tm_platform::win::clipboard::get_text() {
+                                        // v0.9.26 尾部空白清理（复制源常带尾随空格）
                                         let t: String = t
                                             .chars()
                                             .filter(|c| !matches!(c, '\r' | '\n'))
                                             .collect();
+                                        let t = t.trim_end().to_string();
                                         if !t.is_empty() {
                                             if let Some(d) = st.fling_dlg.as_mut() {
                                                 let mut cs: Vec<char> = d.q.chars().collect();

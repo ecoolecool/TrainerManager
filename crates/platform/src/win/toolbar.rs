@@ -296,6 +296,8 @@ impl ToolbarState {
             return false;
         }
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        // v0.9.26 尾部空白清理：复制源常带尾随空格/换行，原样粘会多个空格
+        let clean = clean.trim_end().to_string();
         if clean.is_empty() {
             return false;
         }
@@ -355,8 +357,8 @@ mod tests {
         // 未聚焦不生效
         assert!(!st.paste("abc"));
         st.focus_search = true;
-        // 换行/控制符剥掉，正文追加
-        assert!(st.paste("ab\r\ncd\te"));
+        // 换行/控制符剥掉、尾部空白清理，正文追加
+        assert!(st.paste("ab\r\ncd\te "));
         assert_eq!(st.query, "abcde");
         // 下拉展开时不生效
         st.date_open = true;

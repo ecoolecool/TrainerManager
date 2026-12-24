@@ -308,8 +308,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // v0.9.15 只转发可打印字符：控制符（<0x20，含 IME 偶发发出的
             // 0x10 之类）会被文本框当普通字符插入成不可见垃圾；回车/退格
             // 等编辑键已由 WM_KEYDOWN 分支处理。
+            // v0.9.26 Ctrl 按住时一律不转发：个别输入法/键盘布局下 Ctrl+V
+            // 除 WM_KEYDOWN 外还会补发一个 0x20 空格 WM_CHAR，导致粘贴内容
+            // 尾部多出一个空格（Ctrl 组合键本就不该产生文本）。
             if let Some(ch) = char::from_u32(wp.0 as u32) {
-                if ch >= '\x20' {
+                if ch >= '\x20' && !ctrl_held() {
                     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
                     if ptr != 0 {
                         let st = &mut *(ptr as *mut WinState);

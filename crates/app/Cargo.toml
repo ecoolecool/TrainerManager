@@ -1,6 +1,6 @@
 [package]
 name = "tm-app"
-version = "0.9.25"
+version = "0.9.26"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
