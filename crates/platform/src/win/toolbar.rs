@@ -12,6 +12,24 @@ use tm_core::view::DateFilter;
 /// 工具栏高度（逻辑像素）。
 pub const TOOLBAR_H: f32 = 48.0;
 
+/// 窗口按钮宽度（v0.9.0 自绘 chrome：最小化/最大化/关闭各一枚，右对齐顶栏）。
+pub const WINBTN_W: f32 = 46.0;
+/// 三枚窗口按钮 + 2px 间隙的总预留宽（右侧工具栏按钮不得越过）。
+pub const WINBTN_RESERVE: f32 = WINBTN_W * 3.0 + 2.0;
+
+/// 窗口按钮命中（逻辑坐标；0=最小化 1=最大化/还原 2=关闭；None = 不在按钮上）。
+/// 渲染层与消息层共用，杜绝画/点漂移。
+pub fn winbtn_hit(x: f32, y: f32, client_w: f32) -> Option<u8> {
+    if !(0.0..TOOLBAR_H).contains(&y) {
+        return None;
+    }
+    let x0 = client_w - WINBTN_W * 3.0;
+    if x < x0 || x >= client_w {
+        return None;
+    }
+    Some(((x - x0) / WINBTN_W) as u8)
+}
+
 const CTRL_H: f32 = 26.0;
 const CTRL_Y: f32 = (TOOLBAR_H - CTRL_H) / 2.0;
 const ITEM_H: f32 = 28.0;
@@ -188,9 +206,9 @@ impl ToolbarLayout {
     }
 }
 
-/// 固定 x/宽按钮；超出客户区（留 8px 边距）返回 None（不画不命中）。
+/// 固定 x/宽按钮；超出客户区（右侧为窗口按钮预留 WINBTN_RESERVE）返回 None（不画不命中）。
 fn btn_rect(x: f32, w: f32, client_w: f32) -> Option<Rect> {
-    if x + w > client_w - 8.0 {
+    if x + w > client_w - WINBTN_RESERVE {
         None
     } else {
         Some(Rect::new(x, CTRL_Y, w, CTRL_H))
@@ -333,11 +351,29 @@ mod tests {
 
     #[test]
     fn narrow_window_hides_right_buttons() {
+        // v0.9.0：右侧为窗口按钮预留 140px，按钮逐个提前隐藏
         let l = ToolbarLayout::compute(900.0);
         assert!(l.fling.is_none(), "900px 宽时 FLiNG(882+78) 放不下");
-        assert!(l.update.is_some() && l.cover.is_some());
+        assert!(l.update.is_none() && l.cover.is_none(), "900px 宽时更新/封面按钮让位窗口按钮");
+        assert!(l.dir_select.is_some(), "目录选择(580+84)仍放得下");
         let l = ToolbarLayout::compute(1000.0);
         assert!(l.refresh.is_some());
+        assert!(l.update.is_some() && l.cover.is_none(), "1000px 宽时封面(776+100)让位");
+    }
+
+    #[test]
+    fn winbtn_hit_zones() {
+        let w = 1100.0;
+        // 从右往左三枚 46px：最小化 [962,1008) / 最大化 [1008,1054) / 关闭 [1054,1100)
+        assert_eq!(winbtn_hit(1099.0, 10.0, w), Some(2));
+        assert_eq!(winbtn_hit(1054.0, 10.0, w), Some(2), "关闭区左边界");
+        assert_eq!(winbtn_hit(1030.0, 10.0, w), Some(1));
+        assert_eq!(winbtn_hit(1008.0, 10.0, w), Some(1), "最大化区左边界");
+        assert_eq!(winbtn_hit(985.0, 10.0, w), Some(0));
+        assert_eq!(winbtn_hit(962.0, 10.0, w), Some(0), "最小化区左边界");
+        assert_eq!(winbtn_hit(961.0, 10.0, w), None, "按钮左侧 1px 不算");
+        assert_eq!(winbtn_hit(1000.0, 60.0, w), None, "工具栏以下不算");
+        assert_eq!(winbtn_hit(1100.0 + 1.0, 10.0, w), None, "客户区外不算");
     }
 
     #[test]

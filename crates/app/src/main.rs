@@ -2,6 +2,11 @@
 //! 线程模型（契约 §4）：UI 线程跑 Win32 消息泵 + D2D 渲染，只读不可变快照；
 //! 网络检查在独立工作线程（tokio runtime 随线程创建），结果经 crossbeam 通道
 //! 由 WM_TIMER 轮询取回；core 层无 Win32，platform 层无网络依赖。
+
+// GUI 程序：不分配控制台（双击 exe 不再弹命令行窗口）。
+// 从终端运行时 stdout/stderr 仍继承父控制台，CLI 批处理模式（--recache 等）输出不受影响。
+#![windows_subsystem = "windows"]
+
 mod automation;
 mod covers;
 mod host;

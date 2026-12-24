@@ -12,17 +12,17 @@ use tm_core::model::BadgeKind;
 use crate::cover;
 use crate::device::{Action, GfxMonitor};
 use crate::theme::{Color, Palette};
-use crate::win::toolbar::{Rect, ToolbarLayout, DATE_OPTIONS, TOOLBAR_H};
+use crate::win::toolbar::{Rect, ToolbarLayout, DATE_OPTIONS, TOOLBAR_H, WINBTN_W};
 
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, GetWindowRect, IsZoomed};
 
 /// 双视图：封面图标墙 / 训练器文件列表（C# 的 cover-icon view 与 trainer-file-list view）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -291,6 +291,8 @@ const BADGE_H: f32 = 16.0;
 const PRIMARY: Color = Color(0x21, 0x89, 0xFF);
 /// primary 按钮悬停（C# 1173：MouseOverBackColor 0x47A4FF）。
 const PRIMARY_HOVER: Color = Color(0x47, 0xA4, 0xFF);
+/// 关闭按钮悬停（Win11 系统标题栏同款红 0xC42B1C）。
+const CLOSE_HOVER: Color = Color(0xC4, 0x2B, 0x1C);
 
 /// 悬停命中测试（逻辑像素坐标；渲染层自算，与 app 输入只传鼠标位置）。
 fn hovered(mouse: Option<(f32, f32)>, x: f32, y: f32, w: f32, h: f32) -> bool {
@@ -644,6 +646,8 @@ impl Gfx {
             if let Some(tb) = &frame.toolbar {
                 self.draw_toolbar(&rt, tb, s);
             }
+            // 窗口按钮（v0.9.0 自绘 chrome：最小化/最大化·还原/关闭，右上三枚）
+            self.draw_winbtns(&rt, s);
             // 右键菜单（overlay 最上层，C# ContextMenuStrip）
             if let Some(cm) = &frame.ctx_menu {
                 self.draw_ctx_menu(&rt, cm, s, client_w / s, client_h / s, frame.mouse);
@@ -1563,6 +1567,68 @@ impl Gfx {
             let n = lay.date_items.len() as f32;
             let ir = lay.date_items[0];
             self.stroke_round(rt, ir.x * s, ir.y * s, ir.w * s, n * ir.h * s, 2.0 * s, pal.btn_border);
+        }
+    }
+
+    /// 窗口按钮（v0.9.0 自绘 chrome）：右上三枚 46×TOOLBAR_H，最小化/最大化(还原)/关闭。
+    /// 悬停态按光标实时位置计算（按钮属平台层关注点，不走 app 快照）；
+    /// 点击处理在 window.rs 的 WM_LBUTTONDOWN（与本函数共用 winbtn_hit 几何）。
+    fn draw_winbtns(&self, rt: &ID2D1HwndRenderTarget, s: f32) {
+        let pal = self.frame.palette;
+        let w_dev = self.width as f32;
+        let bar_h = TOOLBAR_H * s;
+        let cw = w_dev / s;
+        let (mx, my, zoomed) = unsafe {
+            // 光标 → 客户区逻辑坐标（windows 0.58 无 ScreenToClient，用窗口矩形换算）
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+            (
+                (pt.x - wr.left) as f32 / s,
+                (pt.y - wr.top) as f32 / s,
+                IsZoomed(self.hwnd).as_bool(),
+            )
+        };
+        for kind in 0u8..3 {
+            let bx = cw - (3.0 - kind as f32) * WINBTN_W;
+            let hov = (0.0..TOOLBAR_H).contains(&my) && mx >= bx && mx < bx + WINBTN_W;
+            let bg = if kind == 2 {
+                if hov {
+                    CLOSE_HOVER
+                } else {
+                    pal.top1
+                }
+            } else if hov {
+                pal.card_hover
+            } else {
+                pal.top1
+            };
+            self.fill_rect(rt, bx * s, 0.0, WINBTN_W * s, bar_h, bg);
+            let gc = if kind == 2 && hov { Color(0xFF, 0xFF, 0xFF) } else { pal.text };
+            let cx = (bx + WINBTN_W / 2.0) * s;
+            let cy = bar_h / 2.0;
+            match kind {
+                0 => {
+                    // 最小化：短横线
+                    self.fill_rect(rt, cx - 5.0 * s, cy - 0.75 * s, 10.0 * s, 1.5 * s, gc);
+                }
+                1 => {
+                    if zoomed {
+                        // 还原：两个错叠方框（前框用按钮底色遮后框）
+                        self.stroke_round(rt, cx - 1.5 * s, cy - 5.0 * s, 7.0 * s, 7.0 * s, 1.0, gc);
+                        self.fill_rect(rt, cx - 5.0 * s, cy - 1.5 * s, 7.0 * s, 7.0 * s, bg);
+                        self.stroke_round(rt, cx - 5.0 * s, cy - 1.5 * s, 7.0 * s, 7.0 * s, 1.0, gc);
+                    } else {
+                        // 最大化：方框
+                        self.stroke_round(rt, cx - 5.0 * s, cy - 4.5 * s, 10.0 * s, 9.0 * s, 1.0, gc);
+                    }
+                }
+                _ => {
+                    // 关闭：✕（与搜索框清除按钮同字形）
+                    self.draw_text_c(rt, "✕", &self.center_fmt, bx * s, 0.0, WINBTN_W * s, bar_h, gc);
+                }
+            }
         }
     }
 
