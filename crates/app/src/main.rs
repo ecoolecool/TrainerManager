@@ -27,6 +27,7 @@ use chrono::Local;
 use clap::Parser;
 
 use tm_core::config::{migrate, Store, Theme};
+use tm_core::plugin_api::Fetcher;
 use tm_core::portable::resolve_dir;
 use tm_core::detect::{detect, parse_game_paths};
 use tm_core::game_names::{builtin_cn_map, lookup_cn};
@@ -389,8 +390,9 @@ enum UiEvent {
     Fling,
     /// Steam appid 缓存刷新完成，行内平台可能已变化。
     Detected,
-    /// 菜单"下载最新版修改器"完成（游戏名 + 结果；成功后 poll 里刷新缓存+重扫）。
-    Download(String, Result<updates::DownloadedFile, String>),
+    /// 菜单"下载最新版修改器"完成（游戏名 + 自动检索到的 FlingInfo（若有）+
+    /// 结果；成功后 poll 里刷新缓存+重扫）。
+    Download(String, Option<FlingInfo>, Result<updates::DownloadedFile, String>),
     /// 菜单"获取 / 更新封面"完成（要写入 GameNames 的 (游戏, 中文名) 列表）。
     CoverBatch(Vec<(String, String)>),
     /// 菜单"手动输入名称获取封面"完成（游戏名 + 搜索词 + 是否成功）。
@@ -888,10 +890,19 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 UiEvent::Fling | UiEvent::Detected => changed = true,
-                UiEvent::Download(game, res) => {
+                UiEvent::Download(game, info, res) => {
                     // C# 3344-3350：成功 → has_update=false + SaveFlingCache + MarkRecent
                     // + Scan/ApplyFilter + "已下载"弹窗；失败 → 警告弹窗。
+                    // v0.9.12：info 为无缓存时自动检索的结果 → 并入缓存（下载失败
+                    // 也落盘，下次免再检索）。
                     st.busy = false;
+                    let had_info = info.is_some();
+                    if let Some(mut fi) = info {
+                        if let Some(old) = st.fling.get(&game) {
+                            fi.seen = fi.seen || old.seen;
+                        }
+                        st.fling.insert(game.clone(), fi);
+                    }
                     match res {
                         Ok(d) => {
                             if let Some(fi) = st.fling.get_mut(&game) {
@@ -925,6 +936,18 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                             });
                         }
                         Err(e) => {
+                            // v0.9.12：检索到的页面信息照样落盘（下载失败不该
+                            // 让下次点击重新检索）。
+                            if had_info {
+                                if let Some(dir) = &poll_dir {
+                                    if writable {
+                                        let _ = std::fs::write(
+                                            dir.join("_fling_updates.txt"),
+                                            updates::render_fling_cache(&st.fling),
+                                        );
+                                    }
+                                }
+                            }
                             st.modal = Some(ModalData {
                                 caption: "下载修改器".to_string(),
                                 text: e,
@@ -1897,6 +1920,9 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                     }
                                 }
                                 // 4 下载最新版修改器（C# DownloadLatest 3264）
+                                // v0.9.12 改进：无缓存链接时不再弹"请先检查更新"，
+                                // 而是由工作线程自动检索 FLiNG（等价于"游戏修改器
+                                // 更新"里的单游戏检查）后再下载。
                                 4 => {
                                     if let Some(g) = st.sel_game.clone() {
                                         let link = st
@@ -1904,34 +1930,24 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                                             .get(&g)
                                             .map(|f| f.link.clone())
                                             .unwrap_or_default();
-                                        if link.is_empty() {
-                                            st.modal = Some(ModalData {
-                                                caption: "下载修改器".to_string(),
-                                                text: NO_UPDATE_MSG.to_string(),
-                                                yes_no: false,
-                                                warn: false,
-                                                tag: None,
-                                            });
-                                        } else {
-                                            let folder = st
-                                                .rows
-                                                .iter()
-                                                .find(|r| r.game == g)
-                                                .map(|r| r.folder.clone());
-                                            match folder {
-                                                Some(folder) if folder.is_dir() => {
-                                                    st.busy = true;
-                                                    do_download = Some((g, link, folder));
-                                                }
-                                                _ => {
-                                                    st.modal = Some(ModalData {
-                                                        caption: "下载修改器".to_string(),
-                                                        text: "找不到游戏文件夹。".to_string(),
-                                                        yes_no: false,
-                                                        warn: true,
-                                                        tag: None,
-                                                    });
-                                                }
+                                        let folder = st
+                                            .rows
+                                            .iter()
+                                            .find(|r| r.game == g)
+                                            .map(|r| r.folder.clone());
+                                        match folder {
+                                            Some(folder) if folder.is_dir() => {
+                                                st.busy = true;
+                                                do_download = Some((g, link, folder));
+                                            }
+                                            _ => {
+                                                st.modal = Some(ModalData {
+                                                    caption: "下载修改器".to_string(),
+                                                    text: "找不到游戏文件夹。".to_string(),
+                                                    yes_no: false,
+                                                    warn: true,
+                                                    tag: None,
+                                                });
                                             }
                                         }
                                     }
@@ -2278,15 +2294,47 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
         if let Some((game, link, folder)) = do_download {
             // C# DownloadLatest 3295：WaitCursor（此处 = busy 标志）+ 工作线程下载。
             // 偏差：C# 在 UI 线程同步 curl 下载；这里走后台线程不冻结界面。
+            // v0.9.12：link 为空 → 先自动检索该游戏的 FLiNG 页面（等价于
+            // "游戏修改器更新"里的单游戏检查），命中后下载；检索结果随事件
+            // 送回，主线程并入缓存。
             let tx_dl = menu_tx.clone();
             std::thread::spawn(move || {
+                let mut info: Option<FlingInfo> = None;
                 let res = match http::HttpFetcher::new() {
-                    Ok(f) => updates::download_latest(&f, &link, &folder),
+                    Ok(f) => {
+                        let mut link = link;
+                        if link.is_empty() {
+                            match f.get_text(&updates::search_url(&game)) {
+                                Err(e) => Err(format!(
+                                    "下载出错：{e}\n可以右键“打开 FLiNG 修改器页面”手动下载。"
+                                )),
+                                Ok(json) => match tm_core::fling::parse_fling_posts(&json, &game)
+                                {
+                                    Some(fi) => {
+                                        if fi.link.is_empty() {
+                                            Err(format!(
+                                                "FLiNG 上没有找到“{game}”的修改器下载链接。\n可右键“查看 FLiNG 修改器信息”手动挑选。"
+                                            ))
+                                        } else {
+                                            info = Some(fi.clone());
+                                            link = fi.link;
+                                            updates::download_latest(&f, &link, &folder)
+                                        }
+                                    }
+                                    None => Err(format!(
+                                        "FLiNG 上没有找到“{game}”的修改器页面。\n可右键“查看 FLiNG 修改器信息”手动搜索。"
+                                    )),
+                                },
+                            }
+                        } else {
+                            updates::download_latest(&f, &link, &folder)
+                        }
+                    }
                     Err(e) => Err(format!(
                         "下载出错：{e}\n可以右键“打开 FLiNG 修改器页面”手动下载。"
                     )),
                 };
-                let _ = tx_dl.send(UiEvent::Download(game, res));
+                let _ = tx_dl.send(UiEvent::Download(game, info, res));
             });
         }
         if let Some((game, cn)) = do_fetch_cover {
