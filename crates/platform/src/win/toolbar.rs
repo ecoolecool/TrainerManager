@@ -289,6 +289,20 @@ impl ToolbarState {
         true
     }
 
+    /// v0.9.25 Ctrl+V 粘贴：把剪贴板文本追加进搜索框（剥掉换行与控制符；
+    /// 仅搜索框聚焦且下拉收起时生效）。返回是否插入了内容。
+    pub fn paste(&mut self, text: &str) -> bool {
+        if !self.focus_search || self.date_open {
+            return false;
+        }
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if clean.is_empty() {
+            return false;
+        }
+        self.query.push_str(&clean);
+        true
+    }
+
     /// 特殊键（WM_KEYDOWN 虚拟键码）。返回是否消费。
     /// VK_BACK=0x08 VK_ESCAPE=0x1B VK_RETURN=0x0D
     pub fn on_key(&mut self, vk: u32) -> bool {
@@ -334,6 +348,21 @@ impl ToolbarState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_strips_control_chars_when_focused() {
+        let mut st = ToolbarState::default();
+        // 未聚焦不生效
+        assert!(!st.paste("abc"));
+        st.focus_search = true;
+        // 换行/控制符剥掉，正文追加
+        assert!(st.paste("ab\r\ncd\te"));
+        assert_eq!(st.query, "abcde");
+        // 下拉展开时不生效
+        st.date_open = true;
+        assert!(!st.paste("x"));
+        assert_eq!(st.query, "abcde");
+    }
 
     #[test]
     fn layout_matches_csharp_positions() {

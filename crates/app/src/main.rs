@@ -2045,6 +2045,16 @@ fn run(args: Args, serve: bool) -> Result<(), String> {
                         do_refresh = true;
                     } else if st.toolbar.on_key(vk) {
                         st.dirty = true;
+                    } else if vk == 0x56 && st.toolbar.focus_search {
+                        // Ctrl+V 粘贴进左上角搜索框（v0.9.25；Ctrl 按住时
+                        // WM_CHAR 发的是被平台层过滤的 0x16，不会重复插入）
+                        if tm_platform::win::window::ctrl_held() {
+                            if let Some(t) = tm_platform::win::clipboard::get_text() {
+                                if st.toolbar.paste(&t) {
+                                    st.dirty = true;
+                                }
+                            }
+                        }
                     } else if vk == 0x0D {
                         // Enter = C# RunSelected
                         run_selected(&mut st);
