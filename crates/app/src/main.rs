@@ -3332,6 +3332,7 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
             installed: true,
             is_all: true,
             mark: None,
+            platform: None,
             cover: None,
         }];
         for &gi in &gl {
@@ -3350,6 +3351,7 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
                 installed: r.platform.is_some(),
                 is_all: false,
                 mark,
+                platform: r.platform,
                 cover: r.cover.clone(),
             });
         }
@@ -3376,9 +3378,7 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
                     if let Some(cn) = &r.cn {
                         sub.push(cn.clone());
                     }
-                    if let Some(p) = r.platform {
-                        sub.push(p.as_str().to_string());
-                    }
+                    // v0.9.2：平台标记移出副标题，改画在封面左上角胶囊。
                     sub.push(format_size(r.size));
                     // C# tileTip 4000/4015：FLiNG 有新版本 → 悬停提示新版本日期。
                     let tip = match fling.get(&r.game) {
@@ -3391,6 +3391,7 @@ fn build_frame(st: &mut UiState) -> FrameSnapshot {
                         title: r.game.clone(),
                         subtitle: Some(sub.join(" · ")),
                         installed: r.platform.is_some(),
+                        platform: r.platform,
                         badge,
                         cover: r.cover.clone(),
                         tip,

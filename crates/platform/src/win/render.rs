@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use image::RgbaImage;
-use tm_core::model::BadgeKind;
+use tm_core::model::{BadgeKind, Platform};
 
 use crate::cover;
 use crate::device::{Action, GfxMonitor};
@@ -37,6 +37,8 @@ pub struct TileItem {
     pub title: String,
     pub subtitle: Option<String>,
     pub installed: bool,
+    /// 平台标记（v0.9.2：画在封面左上角胶囊，C# 4327-4329 配色）。
+    pub platform: Option<Platform>,
     pub badge: Option<BadgeKind>,
     pub cover: Option<RgbaImage>,
     /// 悬停提示（C# tileTip 4015-4016："FLiNG 有新版本 yyyy-MM-dd"；None = 无）。
@@ -68,6 +70,8 @@ pub struct GameItem {
     pub is_all: bool,
     /// 标记 pill（"新增 MM-DD" 绿 / "更新 MM-DD" 橙）：(是否更新, "MM-DD")；None = 无标记。
     pub mark: Option<(bool, String)>,
+    /// 平台标记（v0.9.2：行 2 右侧胶囊，与图块左上角同款配色）。
+    pub platform: Option<Platform>,
     pub cover: Option<RgbaImage>,
 }
 
@@ -802,8 +806,8 @@ impl Gfx {
         }
     }
 
-    fn draw_badge(&self, rt: &ID2D1RenderTarget, kind: BadgeKind, x: f32, y: f32, pal: &Palette) {
-        self.fill_round(rt, x, y, BADGE_W, BADGE_H, 4.0, pal.badge);
+    fn draw_badge(&self, rt: &ID2D1RenderTarget, kind: BadgeKind, x: f32, y: f32, s: f32, pal: &Palette) {
+        self.fill_round(rt, x, y, BADGE_W * s, BADGE_H * s, 4.0 * s, pal.badge);
         let text = match kind {
             BadgeKind::New => "新",
             BadgeKind::Upd => "更",
@@ -814,10 +818,30 @@ impl Gfx {
             &self.small_fmt,
             x,
             y,
-            BADGE_W,
-            BADGE_H,
+            BADGE_W * s,
+            BADGE_H * s,
             Color::rgb(0xFF, 0xFF, 0xFF),
         );
+    }
+
+    /// 平台标记胶囊（v0.9.2；C# 4324-4340 配色：Steam 浅蓝底深蓝字、
+    /// Epic 白底黑字、PC 绿底白字）。x/y 为设备像素，内部按 s 缩放。
+    fn draw_platform_tag(&self, rt: &ID2D1RenderTarget, p: Platform, x: f32, y: f32, s: f32) {
+        let label = p.as_str();
+        let (bg, fg) = match p {
+            Platform::Steam => (Color::rgb(0x66, 0xC0, 0xF4), Color::rgb(0x1B, 0x28, 0x38)),
+            Platform::Epic => (Color::rgb(0xF2, 0xF2, 0xF2), Color::rgb(0x2A, 0x2A, 0x2A)),
+            Platform::Pc => (Color::rgb(0x4C, 0xAF, 0x50), Color::rgb(0xFF, 0xFF, 0xFF)),
+        };
+        let w = (self.text_width(label, 10.5) + 14.0) * s;
+        let h = 17.0 * s;
+        self.fill_round(rt, x, y, w, h, 8.0 * s, bg);
+        self.draw_text_c(rt, label, &self.pill_fmt, x, y, w, h, fg);
+    }
+
+    /// 平台标记胶囊宽度（供行内截断让位；与 draw_platform_tag 同参数）。
+    fn platform_tag_w(&self, p: Platform, s: f32) -> f32 {
+        (self.text_width(p.as_str(), 10.5) + 14.0) * s
     }
 
     /// 图块墙（rx/ry/rw/rh = 内容区，逻辑×s 后的设备像素；滚动 = scroll.right）。
@@ -872,9 +896,12 @@ impl Gfx {
                 }
             }
 
-            // 角标
+            // 角标（右上"新/更"）+ 平台标记（左上，v0.9.2 移入封面角）
             if let Some(kind) = item.badge {
-                self.draw_badge(rt, kind, cx + cs - BADGE_W * s, cy, &frame.palette);
+                self.draw_badge(rt, kind, cx + cs - BADGE_W * s, cy, s, &frame.palette);
+            }
+            if let Some(p) = item.platform {
+                self.draw_platform_tag(rt, p, cx + 5.0 * s, cy + 5.0 * s, s);
             }
 
             // 标题 / 副标题
@@ -1171,7 +1198,14 @@ impl Gfx {
                 avail -= pw + 8.0 * s;
             }
 
-            // 行 1：中文名（无则英文名）粗体；行 2：英文名
+            // 行 1：中文名（无则英文名）粗体；行 2：英文名（右侧让位平台标记）
+            let mut avail2 = avail;
+            if let Some(p) = item.platform {
+                let tw = self.platform_tag_w(p, s);
+                self.draw_platform_tag(rt, p, right_limit - cnt_w - 8.0 * s - tw, y + 27.0 * s, s);
+                avail2 = (right_limit - cnt_w - 8.0 * s - tw - 6.0 * s).max(txx);
+                avail2 -= txx;
+            }
             self.draw_text(
                 rt,
                 &self.truncate(item.cn.as_deref().unwrap_or(&item.title), avail / s, 13.0),
@@ -1185,11 +1219,11 @@ impl Gfx {
             if item.cn.is_some() {
                 self.draw_text(
                     rt,
-                    &self.truncate(&item.title, avail / s, 10.0),
+                    &self.truncate(&item.title, avail2 / s, 10.0),
                     &self.small_fmt,
                     txx,
                     y + 29.0 * s,
-                    avail,
+                    avail2,
                     14.0 * s,
                     c2,
                 );
